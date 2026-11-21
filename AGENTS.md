@@ -23,10 +23,13 @@ prompt-cache doctor, with a SQLite ledger. Measured results are in
   the ledger, must pass on Windows (`pathlib`, no shell assumptions).
 - Every number in README or docs traces to `docs/results.md`, which traces to
   `measurements/<date>/`. `scripts/measure/analyse.py` rebuilds `summary.md` and
-  `summary.json` there offline (CI diffs them), and `tests/test_docs.py` checks every README
-  and CITATION number against `summary.json` or the price table. Sections 1-5 of
-  `docs/results.md` have no committed raw data and are not checked. Live measurements spend real money or subscription quota: run them
-  only when asked, and keep `MEASURE_STOP_AT` set.
+  `summary.json` there offline (CI diffs them), and `tests/test_docs.py` checks every number in
+  the README, CITATION and sections 6-9 of `docs/results.md` against `summary.json` or the
+  price table. Sections 1-5 have no committed raw data and are not checked. The list prices
+  (`LIST_PRICES`) and worst-case constants in `analyse.py` are fixed as of the measurement,
+  not read from `prices.toml`; the rebuild fails if a ledger row's cost disagrees with those
+  prices. Live measurements spend real money or subscription quota: run them only when asked,
+  and keep `MEASURE_STOP_AT` set.
 - The version lives in both `pyproject.toml` and `src/skinflint/__init__.py` (and
   `CITATION.cff`, `uv.lock`); bump them together. User-visible changes get a note in
   `docs/release-notes-<version>.md`; do not hand-edit `CHANGELOG.md`.
@@ -50,5 +53,3 @@ uv run python scripts/bench.py      # proxy overhead (noisy; order of magnitude 
 CI (`.github/workflows/ci.yml`) runs lint and tests on Linux, macOS and Windows with Python
 3.11-3.13, then builds the wheel, installs it into a fresh environment and runs the CLI
 against a fake upstream. Actions are pinned to commit SHAs.
-
-Open work is in `backlog.md`.

@@ -122,17 +122,18 @@ def test_fixtures_same_events_for_any_chunking(path, crlf):
 def test_large_single_event_fed_in_small_chunks_is_linear():
     payload = b"data: " + b"x" * 2_000_000 + b"\n\n"
     parser = SSEParser()
-    t0 = time.perf_counter()
+    # CPU time, not wall time: a busy machine can stall the process for seconds.
+    t0 = time.process_time()
     events = []
     for i in range(0, len(payload), 64):
         events += parser.feed(payload[i : i + 64])
-    assert time.perf_counter() - t0 < 5
+    assert time.process_time() - t0 < 5
     assert len(events) == 1 and len(events[0].data) == 2_000_000
 
 
 def test_many_events_in_one_chunk():
     raw = b"event: ping\ndata: {}\n\n" * 50_000
-    t0 = time.perf_counter()
+    t0 = time.process_time()  # CPU time: see above
     events = SSEParser().feed(raw)
-    assert time.perf_counter() - t0 < 5
+    assert time.process_time() - t0 < 5
     assert len(events) == 50_000

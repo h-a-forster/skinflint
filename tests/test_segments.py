@@ -305,10 +305,11 @@ def test_segment_300_messages_fast():
     body = big_body(300)
     assert len(body["messages"]) == 300
     best = float("inf")
+    # CPU time, not wall time: a busy machine can stall the process for seconds.
     for _ in range(3):
-        t = time.perf_counter()
+        t = time.process_time()
         segs = segment(*A, body)
-        best = min(best, time.perf_counter() - t)
+        best = min(best, time.process_time() - t)
     assert len(segs) > 500
     assert best < 0.05, best
 

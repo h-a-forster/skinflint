@@ -241,8 +241,9 @@ Findings:
 - Through a proxy, Claude Code's default prompt is 67% larger than direct (35,995 against
   21,593 tokens on 2.1.296). `ENABLE_TOOL_SEARCH=true` removes the difference.
 - With tool search on, four MCP servers cost 846 tokens per request: their tools are deferred
-  and only a list of names (449 tokens) and the servers' instructions (410) are sent. With it
-  off they cost 7,591, of which 6,687 are tool definitions.
+  and only their names (the list of deferred tools grows from 120 to 449 tokens) and the
+  servers' instructions (410) are sent. With it off they cost 7,591, of which 6,687 are tool
+  definitions.
 - From 2.1.250 to 2.1.296 (six weeks), the default prompt grew by 767 tokens (2.2%) with
   tool search off and by 873 (4.3%) with it on.
 - Newer models tokenise the same request differently: 35,995 tokens on Haiku 4.5, 32,397 on
@@ -266,8 +267,8 @@ and write a summary of each, about 40 turns if never stopped. Agents marked "kil
 | r5 | Opus 5.5 | estimate | $1 | 8 | 3 | 5 | $0.8975 | -10.3% |
 | r6 | Opus 5.5 | estimate | $1 | 6 | 0 | 6 | $0.9873 | -1.3% |
 | r9 | Sonnet 5.5 | estimate | $1 | 8 | 1 | 7 | $1.0896 | +9.0% |
-| r7 | Sonnet 5.5 | worst_case | $1 | 6 | 0 | 6 | $0 | -100% |
-| r8 | Opus 5.5 | worst_case | $1 | 4 | 0 | 4 | $0 | -100% |
+| r7 | Sonnet 5.5 | worst_case | $1 | 6 | 0 | 6 | $0 | -100.0% |
+| r8 | Opus 5.5 | worst_case | $1 | 4 | 0 | 4 | $0 | -100.0% |
 | r10 | Sonnet 5.5 | worst_case | $5 | 6 | 1 | 4 | $1.5643 | -68.7% |
 
 Findings:
@@ -284,7 +285,7 @@ Findings:
   ended 1-11% under the cap.
 - `reserve = "worst_case"` never went over. It reserved $1.57 for a first Claude Code request
   on Sonnet 5.5 (up to $1.97 for a later one in r10, as the prompt grew) and $3.13 on Opus
-  5.5, against an actual $0.01-0.27 per request. A $1 cap therefore refused every first
+  5.5, against an actual $0.01-0.26 per request. A $1 cap therefore refused every first
   request.
   With a $5 cap, three requests filled the cap with reservations at the start, so three of
   six agents were refused on their first request; the round spent $1.56.
@@ -293,7 +294,7 @@ Findings:
   5.5, 128,000 tokens at $22/MTok is $2.816, which leaves $0.31 for a prompt of about 36k
   tokens at the 1-hour cache-write rate ($8/MTok x 1.1). On Sonnet 5.5, 128,000 at $11/MTok is
   $1.408, which leaves $0.16 for about 37k tokens. With 32,000 output tokens the prompt bound
-  would have to be about 276k tokens.
+  would have to be about 276k tokens on Opus 5.5 (277k on Sonnet 5.5).
 - The refusal message counts reservations as used: "$4.70 of $5.00 used this session" was
   $0 spent plus $4.70 reserved.
 - No agent retried a refused request. Claude Code printed the 402 and exited with
@@ -324,8 +325,9 @@ example r5: $0.6285 reported, $0.8975 in the ledger).
 There is no ground truth for the cut-off rows. The API's usage for a stream that the client
 abandoned is not visible to the client or the proxy, and a subscription shows no per-request
 bill. The estimate can be low by any thinking the model did not stream and by output generated
-after the connection closed. As a plausibility check, a completed request at the same step of
-the same task in r5 had 581 output tokens; the two cut-off ones were estimated at 568 and 575.
+after the connection closed. As a plausibility check, the three completed requests at the same
+step of the same task in r5 (the same cached prefix) had 581, 691 and 756 output tokens; the two
+cut-off ones were estimated at 568 and 575.
 
 ## 8. Cache breakers
 
@@ -337,14 +339,14 @@ The system prompt carried a per-trial nonce, so trials shared only the tool-defi
 
 | Change before turn 2 | Turn-2 cost | Read / written on turn 2 | API `cache_miss_reason` | skinflint verdict |
 |---|---:|---|---|---|
-| none (control) | $0.0039 | 35,964 / 58-81 | none | hit |
-| one tool removed (`--disallowedTools NotebookEdit`) | $0.0220 | 25,921 / 9,622 | `tools_changed` | `tools changed: NotebookEdit removed` |
+| none (control) | $0.0039 | 35,964-35,965 / 58-81 | none | hit |
+| one tool removed (`--disallowedTools NotebookEdit`) | $0.0220 | 25,921 / 9,622-9,632 | `tools_changed` | `tools changed: NotebookEdit removed` |
 | one MCP server added (`--mcp-config`, memory) | $0.0759 first, $0.0223 after | 0 / 37,880, then 28,250 / 9,627-9,643 | `tools_changed` | `tools changed: ListMcpResourcesTool, ... +9 more added`, then `hit` |
 | model switched to Haiku 5.5 | $0.0089 first, $0.0029 after | 0 / 44,384, then 31,571 / 12,813 | none | `cold` / `partial`: first request of this agent |
 | idle 5m32s with `CLAUDE_CODE_PROMPT_CACHE_TTL=5m` (Sonnet 4.6) | $0.1321 | 0 / 35,216 | none | `expired: 5m32s ... exceeds the 5m00s cache lifetime` |
-| `CLAUDE.md` edited | $0.0042 | 36,099 / 180-194 | none | hit |
-| `--append-system-prompt` changed | $0.0039 | 35,964 / 55-62 | none | hit |
-| `--system-prompt` replaced | $0.0039 | 35,969 / 53-63 | none | hit |
+| `CLAUDE.md` edited | $0.0042 | 36,099-36,100 / 180-194 | none | hit |
+| `--append-system-prompt` changed | $0.0039 | 35,963-35,964 / 55-62 | none | hit |
+| `--system-prompt` replaced | $0.0039 | 35,968-35,969 / 53-63 | none | hit |
 | new git commit in the working directory | $0.0039 | 36,040-36,044 / 58-65 | none | hit |
 
 Turn-2 cost is the increase in Claude Code's `total_cost_usd`, which is cumulative on

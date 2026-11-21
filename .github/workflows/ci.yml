@@ -37,6 +37,11 @@ jobs:
           uv run ruff check .
           uv run ruff format --check .
 
+      - name: Fetch tags
+        # tests/test_docs.py compares CITATION.cff's date-released with its version's tag date;
+        # the checkout above fetches no tags, so that test would skip.
+        run: git fetch --no-tags --depth=1 origin "+refs/tags/*:refs/tags/*"
+
       - name: Test
         run: uv run pytest
 
