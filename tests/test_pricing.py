@@ -337,6 +337,56 @@ def test_overrides():
 
 _EST = timezone(timedelta(hours=-5))
 
+_PROMO_TABLE = {
+    "openai": {
+        "defaults": {"cache_write_5m": 1.0, "cache_write_1h": 1.0, "cache_read": 1.0},
+        "models": {
+            "promo-model": {
+                "input": 5.0,
+                "output": 30.0,
+                "cache_read": 0.50,
+                "cache_write_5m": 6.25,
+                "long_context": {
+                    "threshold": 272000,
+                    "input": 10.0,
+                    "output": 45.0,
+                    "cache_read": 1.0,
+                    "cache_write_5m": 12.5,
+                },
+                "promo": {
+                    "until": "2026-11-30",
+                    "input": 4.0,
+                    "output": 20.0,
+                    "cache_read": 0.40,
+                    "cache_write_5m": 5.0,
+                    "long_context": {
+                        "threshold": 272000,
+                        "input": 8.0,
+                        "output": 30.0,
+                        "cache_read": 0.80,
+                        "cache_write_5m": 10.0,
+                    },
+                },
+            }
+        },
+    }
+}
+
+
+def test_gpt_5_6_sol_standard_rates(pricing):
+    price, exact = pricing.lookup(OAI, "gpt-5.6-sol")
+    assert exact
+    assert (
+        price.input,
+        price.output,
+        price.cache_read,
+        price.cache_write_5m,
+        price.long.input,
+        price.long.output,
+    ) == (5.0, 30.0, 0.50, 6.25, 10.0, 45.0)
+    usage = Usage(input_tokens=100_000, output_tokens=10_000)
+    assert pricing.cost(OAI, "gpt-5.6-sol", usage) == (pytest.approx(0.80), False)
+
 
 @pytest.mark.parametrize(
     ("when", "rates"),
@@ -350,8 +400,8 @@ _EST = timezone(timedelta(hours=-5))
     ],
 )
 def test_promotion_ends_on_its_date(when, rates):
-    p = Pricing.load(now=lambda: when)
-    price, exact = p.lookup(OAI, "gpt-5.6-sol")
+    p = Pricing.from_dict(_PROMO_TABLE, now=lambda: when)
+    price, exact = p.lookup(OAI, "promo-model")
     assert exact
     assert (
         price.input,
@@ -361,17 +411,19 @@ def test_promotion_ends_on_its_date(when, rates):
         price.long.output,
     ) == rates
     usage = Usage(input_tokens=100_000)
-    assert p.cost(OAI, "gpt-5.6-sol", usage) == (pytest.approx(rates[0] / 10), False)
-    assert p.max_cost(OAI, "gpt-5.6-sol", 100_000, 0, service_tier="default") == pytest.approx(
+    assert p.cost(OAI, "promo-model", usage) == (pytest.approx(rates[0] / 10), False)
+    assert p.max_cost(OAI, "promo-model", 100_000, 0, service_tier="default") == pytest.approx(
         rates[0] * 1.25 / 10
     )
-    assert any(m == "gpt-5.6-sol" and pr is price for _, m, pr in p.models())
+    assert any(m == "promo-model" and pr is price for _, m, pr in p.models())
 
 
 def test_override_replaces_promotion():
     during = datetime(2026, 11, 20, tzinfo=UTC)
-    p = Pricing.load({"gpt-5.6-sol": {"input": 3, "output": 9}}, now=lambda: during)
-    price, _ = p.lookup(OAI, "gpt-5.6-sol")
+    p = Pricing.from_dict(
+        _PROMO_TABLE, overrides={"promo-model": {"input": 3, "output": 9}}, now=lambda: during
+    )
+    price, _ = p.lookup(OAI, "promo-model")
     assert (price.input, price.output) == (3, 9)
 
 
