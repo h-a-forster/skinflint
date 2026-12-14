@@ -4,69 +4,38 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
-A local proxy for the Anthropic and OpenAI APIs. It caps what coding agents spend, shows
-where every prompt token goes, and explains each prompt-cache miss. By default a cap holds
-only each request's prompt, so requests already in flight can carry spend past it (by up to
-9% in [our runs](docs/results.md#7-caps-under-parallel-load)); `reserve = "worst_case"` never
-went over.
+**Atomic spend caps, prompt-token profiling, and prompt-cache miss diagnosis for Anthropic and OpenAI coding agents — in one local proxy.**
 
-Point Claude Code, Codex or any SDK at `http://127.0.0.1:4100`. Requests are forwarded
-as sent, apart from two optional additions that make metering work
-([details](docs/how-it-works.md#forwarding)). Each one is checked against your budgets first
-and recorded after.
+Point Claude Code, Codex, or any Anthropic/OpenAI SDK at `http://127.0.0.1:4100`. Requests are
+forwarded as sent (apart from two optional metering additions,
+[details](docs/how-it-works.md#forwarding)), checked atomically against your budgets before
+leaving your machine, and logged to a local SQLite ledger. By default a cap holds only each
+request's prompt, so requests already in flight can carry spend past it (by up to 9% in
+[our runs](docs/results.md#7-caps-under-parallel-load)); `reserve = "worst_case"` never went over.
 
-## Findings
+Depends only on `aiohttp` (plus `backports.zstd` before Python 3.14). No keys to provision, no
+telemetry, and API credentials are never stored or logged.
 
-From [measurements](docs/results.md) of Claude Code 2.1.296 and earlier, taken through skinflint.
+## Architecture
 
-- **A one-word answer carries a large fixed prompt.** `Reply with exactly: hi` sends 21,328
-  prompt tokens with tool search on, 12,275 of them built-in tool definitions, and Claude Code called no tools
-  ([section 6](docs/results.md#6-fixed-context-overhead-by-version)).
-- **A custom `ANTHROPIC_BASE_URL` silently changes the prompt.** Claude Code turns tool search
-  off and sends 35,995 tokens instead of 21,593 (+67%) unless `ENABLE_TOOL_SEARCH=true` is set
-  ([section 6](docs/results.md#6-fixed-context-overhead-by-version)).
-- **Estimate-mode caps can overshoot; worst-case mode cannot.** With `reserve = "estimate"`,
-  spend ended between $0.8906 and $1.0896 on a $1 cap (up to 9.0% over) under parallel agents.
-  `reserve = "worst_case"` never went over, but reserved $1.57 for a first Sonnet 5.5 request ($1.97 later in a session) and
-  $3.13 for a first Opus 5.5 request, so it needs caps of several dollars
-  ([section 7](docs/results.md#7-caps-under-parallel-load)).
-- **Tool changes are the expensive cache breaks.** Adding one MCP server re-wrote 37,880 tokens
-  and made turn 2 cost 19 times the control; editing `CLAUDE.md` or the system prompt broke
-  nothing ([section 8](docs/results.md#8-cache-breakers)).
-- **The ledger agrees with Claude Code.** Across 111 runs the totals were identical,
-  $10.107486 each ([section 9](docs/results.md#9-ledger-against-claude-codes-reported-cost)).
+```text
+agent / SDK ──HTTP──▶ skinflint (127.0.0.1:4100) ──HTTPS──▶ api.anthropic.com / api.openai.com
+                        │  1. admit:   atomic BEGIN IMMEDIATE budget check + reservation
+                        │  2. forward: stream SSE / JSON chunks immediately without buffering
+                        │  3. settle:  release reservation & record real usage before EOF
+                        │  4. profile: segment body off the critical path in a worker pool
+                        ▼
+                      SQLite WAL ledger (~/.skinflint/skinflint.db)
+                        ▲
+             skinflint report / profile / cache / diff / budget / statusline
+```
 
-## Why
-
-- **Agents spend unattended.** Provider limits are monthly, per organisation or workspace
-  (Anthropic) or per project (OpenAI). `claude -p --max-budget-usd` caps one run and proxies
-  like LiteLLM cap per key, but each needs setup per run or key. skinflint caps every Claude
-  Code and Codex session by the session ids they already send. No keys; it runs locally.
-- **Most of the prompt is not your prompt.** A coding agent sends its tool definitions,
-  system prompt and instruction files on every request, whether or not they are used.
-  See [findings](#findings).
-- **Cache misses are silent.** One changed tool schema or a timestamp in the system prompt
-  re-bills the whole prefix at the cache-write rate. The response only shows a bigger number.
-
-## What it does
-
-- **Spend caps.** Budgets per day, hour, week, month or forever; per scope, per session or per
-  request; in dollars, tokens or requests. Over the cap, the request is refused with the
-  provider's own error format and `x-should-retry: false`, so clients stop instead of
-  retrying. Checks and reservations are atomic, so parallel agents cannot all pass the same
-  remaining budget.
-- **Context profiler.** Splits each request into tool definitions, MCP servers, system
-  prompt, instruction files, skills lists, tool results and messages, and attributes the real
-  token count and cost to each. Flags tools and MCP servers that are sent on every request and
-  never called.
-- **Cache doctor.** Compares each request with its predecessor and names the block that broke
-  the cached prefix, or reports that the TTL expired, and what the miss cost. Uses Anthropic's
-  cache diagnostics when available.
-- **Ledger.** Every request in SQLite: tokens by cache class, cost, latency, session, agent.
-  `report`, `sessions`, `budget`, and a Claude Code status line.
-
-Depends only on aiohttp (plus `backports.zstd` before Python 3.14). No telemetry. API keys are
-never stored or logged.
+| Stage | Where it runs | Failure behavior |
+|---|---|---|
+| **Admission & caps** | Single-writer SQLite `BEGIN IMMEDIATE` transaction (atomic across parallel agents and processes) | Blocks with provider-native HTTP 402 / 429 + `x-should-retry: false`; never reaches upstream |
+| **Streaming relay** | Async event loop; incremental SSE parser observes bytes as they pass | Proxying never fails if metering fails; client aborts close upstream and estimate streamed output |
+| **Settlement** | Queued before response EOF so follow-up turns see released reservations immediately | Reconciles real usage/cost (or streamed-char estimate on cut-off streams) |
+| **Context profiling** | Background thread pool alongside the upstream call | Optional; ledger row settles even if profiling lags |
 
 ## Quick start
 
@@ -86,7 +55,7 @@ export ENABLE_TOOL_SEARCH=true   # else Claude Code turns tool search off here: 
 claude
 ```
 
-Or wrap one command with its own proxy and cap:
+Or wrap one command with its own private proxy and spend cap (no separate `serve` needed):
 
 ```sh
 skinflint run --cap 2 -- claude -p "fix the failing test"
@@ -95,15 +64,72 @@ skinflint run --cap 2 -- claude -p "fix the failing test"
 `skinflint run` sets `ENABLE_TOOL_SEARCH=true` in the child's environment unless the variable
 is already set. Set `ENABLE_TOOL_SEARCH=false` to opt out.
 
-Then:
+Inspect spend, prompt composition, and cache misses:
 
 ```sh
 skinflint report                  # spend by model, last 24h
-skinflint profile --session last  # where the tokens went
-skinflint cache --session last    # why the cache missed
+skinflint profile --session last  # where the tokens went (and unused tools/MCPs)
+skinflint cache --session last    # why the prompt cache missed and what it cost
 ```
 
-Setup for Codex, the SDKs and the status line: [docs/clients.md](docs/clients.md).
+Setup for Codex, the SDKs and Claude Code's status line: [docs/clients.md](docs/clients.md).
+
+## Measured findings
+
+From reproducible [measurements](docs/results.md) of Claude Code 2.1.296 and earlier
+([raw data](measurements/2026-10-10), regenerated offline by `scripts/measure/analyse.py`).
+Numbers vary with Claude Code version, enabled connectors, MCP servers, skills, and instruction
+files.
+
+![Fixed prompt overhead on a one-word request across direct and proxied Claude Code configurations](docs/figures/prompt-overhead.png)
+
+- **A one-word answer carries a large fixed prompt.** `Reply with exactly: hi` sends 21,328
+  prompt tokens with tool search on, 12,275 of them built-in tool definitions, and Claude Code
+  called no tools ([section 6](docs/results.md#6-fixed-context-overhead-by-version)).
+- **A custom `ANTHROPIC_BASE_URL` silently changes the prompt.** Claude Code turns tool search
+  off and sends 35,995 tokens instead of 21,593 (+67%) unless `ENABLE_TOOL_SEARCH=true` is set
+  ([section 6](docs/results.md#6-fixed-context-overhead-by-version)).
+- **Estimate-mode caps can overshoot; worst-case mode cannot.** With `reserve = "estimate"`,
+  spend ended between $0.8906 and $1.0896 on a $1 cap (up to 9.0% over) under parallel agents.
+  `reserve = "worst_case"` never went over, but reserved $1.57 for a first Sonnet 5.5 request
+  ($1.97 later in a session) and $3.13 for a first Opus 5.5 request, so it needs caps of several
+  dollars ([section 7](docs/results.md#7-caps-under-parallel-load)).
+- **Tool changes are the expensive cache breaks.** Adding one MCP server re-wrote 37,880 tokens
+  and made turn 2 cost 19 times the control; editing `CLAUDE.md` or the system prompt broke
+  nothing ([section 8](docs/results.md#8-cache-breakers)).
+- **The ledger agrees with Claude Code.** Across 111 runs the totals were identical,
+  $10.107486 each ([section 9](docs/results.md#9-ledger-against-claude-codes-reported-cost)).
+
+![Parallel-agent spend against a cap and turn-2 cost of prompt-cache breakers](docs/figures/caps-and-cache.png)
+
+## Why
+
+- **Agents spend unattended.** Provider limits are monthly, per organisation or workspace
+  (Anthropic) or per project (OpenAI). `claude -p --max-budget-usd` caps one run and proxies
+  like LiteLLM cap per key, but each needs setup per run or key. skinflint caps every Claude
+  Code and Codex session by the session ids they already send. No keys; it runs locally.
+- **Most of the prompt is not your prompt.** A coding agent sends its tool definitions,
+  system prompt and instruction files on every request, whether or not they are used.
+  See [measured findings](#measured-findings).
+- **Cache misses are silent.** One changed tool schema or a timestamp in the system prompt
+  re-bills the whole prefix at the cache-write rate. The response only shows a bigger number.
+
+## What it does
+
+- **Spend caps.** Budgets per day, hour, week, month or forever; per scope, per session or per
+  request; in dollars, tokens or requests. Over the cap, the request is refused with the
+  provider's own error format and `x-should-retry: false`, so clients stop instead of
+  retrying. Checks and reservations are atomic, so parallel agents cannot all pass the same
+  remaining budget.
+- **Context profiler.** Splits each request into tool definitions, MCP servers, system
+  prompt, instruction files, skills lists, tool results and messages, and attributes the real
+  token count and cost to each. Flags tools and MCP servers that are sent on every request and
+  never called.
+- **Cache doctor.** Compares each request with its predecessor and names the block that broke
+  the cached prefix, or reports that the TTL expired, and what the miss cost. Uses Anthropic's
+  cache diagnostics when available.
+- **Ledger.** Every request in SQLite: tokens by cache class, cost, latency, session, agent.
+  `report`, `sessions`, `budget`, and a Claude Code status line.
 
 ## Example
 
