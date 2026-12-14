@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -312,6 +313,26 @@ class Txn:
         return cur.lastrowid
 
 
+def _enable_wal(conn: sqlite3.Connection, timeout: float = 5.0) -> None:
+    """Switch a database to WAL mode, handling the immediate SQLITE_BUSY lock-upgrade
+    deadlock when two connections open a brand-new file at the same instant."""
+    deadline = time.monotonic() + timeout
+    delay = 0.01
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if str(mode).lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" not in msg and "busy" not in msg) or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.1)
+
+
 class Store:
     def __init__(self, path: Path | str, *, readonly: bool = False):
         self.path = Path(path)
@@ -337,7 +358,7 @@ class Store:
                         f"{self.path}: schema version {version}, expected {SCHEMA_VERSION}"
                     )
             else:
-                conn.execute("PRAGMA journal_mode = WAL")
+                _enable_wal(conn)
                 conn.execute("PRAGMA synchronous = NORMAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 self._migrate()

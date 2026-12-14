@@ -464,3 +464,26 @@ print(allowed)
     with Store(db) as s:
         assert len(s.records(states=[State.PENDING])) == 5
         assert len(s.records(states=[State.BLOCKED])) == 15
+
+
+def test_concurrent_first_open_enables_wal_without_locking(tmp_path):
+    """Opening a brand-new ledger from several connections at once must not fail on WAL init."""
+    errors: list[BaseException] = []
+    for i in range(15):
+        path = tmp_path / f"fresh_{i}.db"
+        barrier = threading.Barrier(4)
+
+        def open_and_close(p=path, b=barrier):
+            try:
+                b.wait()
+                with Store(p) as s:
+                    assert s._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            except BaseException as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=open_and_close) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert errors == []
