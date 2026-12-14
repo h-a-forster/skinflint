@@ -45,7 +45,7 @@ def parse_time(spec: str | None, now: float | None = None) -> float | None:
             n = float(s[:-1])
         except ValueError:
             n = -1
-        if n >= 0:
+        if math.isfinite(n) and n >= 0:
             return now - n * UNITS[s[-1]]
     try:
         return datetime.strptime(s, "%Y-%m-%d").timestamp()
@@ -197,28 +197,50 @@ def check_port(host: str, port: int) -> None:
     if port == 0:
         return
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(
+            host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
     except OSError as e:
         raise CliError(f"cannot resolve host {host!r}: {e}") from None
-    family, kind, proto, _, addr = infos[0]
-    sock = socket.socket(family, kind, proto)
-    try:
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        else:  # as the listener does: connections in TIME_WAIT must not fail a restart
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(addr)
-    except OSError as e:
-        if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, "winerror", None) in (
-            10048,
-            10013,
-        ):
-            raise CliError(
-                f"port {port} on {host} is already in use; stop the other process or pass --port"
-            ) from None
-        raise CliError(f"cannot listen on {host}:{port}: {e}") from None
-    finally:
-        sock.close()
+
+    def probe(
+        family: int, kind: int, proto: int, addr: tuple[Any, ...], *, extra: bool = False
+    ) -> None:
+        sock = socket.socket(family, kind, proto)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:  # as the listener does: connections in TIME_WAIT must not fail a restart
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6 and hasattr(socket, "IPV6_V6ONLY"):
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(addr)
+        except OSError as e:
+            if e.errno in (errno.EADDRINUSE, errno.EACCES) or getattr(e, "winerror", None) in (
+                10048,
+                10013,
+            ):
+                raise CliError(
+                    f"port {port} on {host or '*'} is already in use; "
+                    "stop the other process or pass --port"
+                ) from None
+            if extra:
+                return
+            raise CliError(f"cannot listen on {host or '*'}:{port}: {e}") from None
+        finally:
+            sock.close()
+
+    loopback = {"0.0.0.0": "127.0.0.1", "::": "::1"}
+    seen: set[tuple[int, str]] = set()
+    for family, kind, proto, _, addr in infos:
+        if (family, addr[0]) in seen:
+            continue
+        seen.add((family, addr[0]))
+        probe(family, kind, proto, addr)
+        # On BSD/macOS, SO_REUSEADDR lets a wildcard bind succeed beside an active loopback
+        # listener (which would then steal local traffic); probe loopback as well.
+        if not hasattr(socket, "SO_EXCLUSIVEADDRUSE") and addr[0] in loopback:
+            probe(family, kind, proto, (loopback[addr[0]], *addr[1:]), extra=True)
 
 
 # -- commands -------------------------------------------------------------------------------
@@ -326,6 +348,7 @@ def run_child(cmd: list[str], env: dict[str, str]) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     import dataclasses
     import logging
+    import secrets
     from datetime import datetime
 
     from skinflint import report
@@ -338,7 +361,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not cmd:
         raise CliError("run: give a command after --, e.g. skinflint run -- claude", code=2)
     cfg = load_config(args)
-    scope = valid_scope(args.scope or f"run-{datetime.now():%Y%m%d-%H%M%S}")
+    scope = valid_scope(args.scope or f"run-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}")
     rules = list(cfg.budgets)
     if args.cap is not None:
         if not math.isfinite(args.cap) or args.cap < 0:
@@ -513,7 +536,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
     from skinflint import profile, report
 
     cfg = load_config(args)
-    store = open_ledger(cfg)
+    store = open_ledger(cfg, args.json)
     if store is None:
         return 0
     with store:
@@ -588,6 +611,7 @@ def cmd_budget(args: argparse.Namespace) -> int:
 def resolve_price(pricing, query: str, provider=None):
     """(provider, model id, how it matched, price) for a model name."""
     from skinflint.model import Provider
+    from skinflint.pricing import _DATE_SUFFIX, _normalise
 
     if provider is not None:
         order = [Provider(provider)]
@@ -596,11 +620,11 @@ def resolve_price(pricing, query: str, provider=None):
     else:
         order = [Provider.OPENAI, Provider.ANTHROPIC]
     fallback = None
+    normalised = _DATE_SUFFIX.sub("", _normalise(query))
     for p in order:
-        price, exact = pricing.lookup(p, query)
-        if price is None:
+        model_id, price, exact = pricing.resolve(p, query)
+        if price is None or model_id is None:
             continue
-        model_id = next(m for pp, m, pr in pricing.models() if pp == p and pr is price)
         if exact:
             if model_id == query:
                 how = "exact"
@@ -609,8 +633,7 @@ def resolve_price(pricing, query: str, provider=None):
             else:
                 how = f"normalised to {model_id}"
             return p, model_id, how, price
-        name = query.lower().rsplit("/", 1)[-1]
-        if name.startswith(model_id):
+        if normalised.startswith(model_id + "-"):
             return p, model_id, f"longest known prefix {model_id}, estimated", price
         if fallback is None:
             how = f"unknown model: priced as {model_id}, the {p} flagship, estimated"

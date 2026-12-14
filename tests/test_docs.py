@@ -265,6 +265,7 @@ FIXED = {
         "Sonnet 5.5",
         "Opus 5.5",
         "Python 3.14",
+        "HTTP 402 / 429",
         "(5m and 1h)",
         "section 6",
         "section 7",

@@ -296,6 +296,44 @@ def test_chat_stream_never_raises_on_garbage(garbage):
         assert tracker.usage.output_tokens == 57 and tracker.finished
 
 
+def test_chat_stream_usage_not_skipped_when_content_contains_usage_null():
+    chunk1 = {"id": "c1", "model": "gpt-5.4", "choices": [{"index": 0, "delta": {"content": "hi"}}]}
+    chunk2 = {
+        "id": "c1",
+        "model": "gpt-5.4",
+        "service_tier": "priority",
+        "choices": [{"index": 0, "delta": {"content": 'example: {"usage": null}'}}],
+        "usage": {"prompt_tokens": 120, "completion_tokens": 30},
+    }
+    raw = (
+        b"data: "
+        + json.dumps(chunk1).encode()
+        + b"\n\ndata: "
+        + json.dumps(chunk2).encode()
+        + b"\n\ndata: [DONE]\n\n"
+    )
+    tracker, forwarded = run(Endpoint.CHAT, raw, injected=True)
+    assert forwarded == raw
+    assert tracker.usage.input_tokens == 120
+    assert tracker.usage.output_tokens == 30
+    assert tracker.usage.service_tier == "priority"
+    assert tracker.finished
+
+
+def test_chat_stream_parser_failure_preserves_bytes_when_stripping():
+    tracker = adapter.stream_tracker(Endpoint.CHAT, True)
+
+    class BrokenParser:
+        def feed(self, _chunk):
+            raise RuntimeError("parser bug")
+
+        def close(self):
+            return []
+
+    tracker._parser = BrokenParser()
+    assert tracker.feed(b"data: hello\n\n") == b"data: hello\n\n"
+
+
 # --- responses streams ----------------------------------------------------------------------
 
 

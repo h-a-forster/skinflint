@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import zlib
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -263,10 +264,11 @@ class Txn:
         BLOCKED, LOST and stale PENDING rows count nothing. A PENDING row is live until
         `pending_ttl` seconds after it was last seen in flight: its arrival, or its latest
         heartbeat (see Store.heartbeat)."""
-        live = f"(state = 'pending' AND {LAST_SEEN_SQL} >= {float(now - pending_ttl)!r})"
+        live = f"(state = 'pending' AND {LAST_SEEN_SQL} >= ?)"
         settled = f"state IN {SETTLED!r}"
+        cutoff = float(now - pending_ttl)
         where = ["1"]
-        args: list[Any] = []
+        args: list[Any] = [cutoff, cutoff, cutoff]
         for column, glob in (("scope", scope_glob), ("model", model_glob)):
             if glob != "*":  # a Python call per row, so skip it for the default
                 where.append(f"fnmatchcase({column}, ?)")
@@ -311,6 +313,26 @@ class Txn:
         return cur.lastrowid
 
 
+def _enable_wal(conn: sqlite3.Connection, timeout: float = 5.0) -> None:
+    """Switch a database to WAL mode, handling the immediate SQLITE_BUSY lock-upgrade
+    deadlock when two connections open a brand-new file at the same instant."""
+    deadline = time.monotonic() + timeout
+    delay = 0.01
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            if str(mode).lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" not in msg and "busy" not in msg) or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.1)
+
+
 class Store:
     def __init__(self, path: Path | str, *, readonly: bool = False):
         self.path = Path(path)
@@ -336,7 +358,7 @@ class Store:
                         f"{self.path}: schema version {version}, expected {SCHEMA_VERSION}"
                     )
             else:
-                conn.execute("PRAGMA journal_mode = WAL")
+                _enable_wal(conn)
                 conn.execute("PRAGMA synchronous = NORMAL")
                 conn.execute("PRAGMA foreign_keys = ON")
                 self._migrate()
@@ -383,9 +405,11 @@ class Store:
             try:
                 yield Txn(self._conn)
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
-            self._conn.execute("COMMIT")
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     @contextmanager
     def read(self) -> Iterator[Txn]:
@@ -395,7 +419,8 @@ class Store:
             try:
                 yield Txn(self._conn)
             finally:
-                self._conn.execute("COMMIT")
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
 
     def insert(self, record: Record) -> int:
         with self.immediate() as txn:
@@ -431,6 +456,20 @@ class Store:
                     ),
                 )
 
+    def save_profile(self, record_id: int, segments: list[Segment]) -> None:
+        """Store calibrated segments for an already-settled row without clobbering body."""
+        blob = encode_segments(segments)
+        with self.immediate():
+            if not self._conn.execute(
+                "SELECT 1 FROM requests WHERE id = ?", (record_id,)
+            ).fetchone():
+                return
+            self._conn.execute(
+                "INSERT INTO profiles (request_id, segments, body) VALUES (?, ?, NULL) "
+                "ON CONFLICT(request_id) DO UPDATE SET segments = excluded.segments",
+                (record_id, blob),
+            )
+
     def mark_lost(self, older_than: float) -> int:
         """PENDING rows last seen in flight (arrival or latest heartbeat) before `older_than`
         become LOST."""
@@ -451,7 +490,8 @@ class Store:
             return 0
         with self.immediate():
             cur = self._conn.executemany(
-                "UPDATE requests SET duration_ms = CAST((? - ts) * 1000 AS INTEGER)"
+                "UPDATE requests SET duration_ms = MAX(COALESCE(duration_ms, 0), "
+                "CAST((? - ts) * 1000 AS INTEGER))"
                 " WHERE id = ? AND state = 'pending'",
                 rows,
             )

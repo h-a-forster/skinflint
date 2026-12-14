@@ -94,6 +94,20 @@ def test_budget_must_be_array_of_tables():
         ({"prices": {"m": {"input": 1, "output": 2, "provider": "google"}}}, "anthropic or openai"),
         ({"prices": {"m": {"input": 1, "output": 2, "long_context": {"input": 2}}}}, "threshold"),
         ({"prices": {"m": {"input": 1, "output": 2, "fast": {"threshold": 2}}}}, "unknown key"),
+        ({"prices": {"m": {"input": float("nan"), "output": 2}}}, "non-negative"),
+        ({"prices": {"m": {"input": float("inf"), "output": 2}}}, "non-negative"),
+        (
+            {
+                "prices": {
+                    "m": {"input": 1, "output": 2, "long_context": {"threshold": float("inf")}}
+                }
+            },
+            "non-negative",
+        ),
+        (
+            {"prices": {"m": {"input": 1, "output": 2, "fast": {"input": float("nan")}}}},
+            "non-negative",
+        ),
     ],
 )
 def test_invalid_sections(data, message):

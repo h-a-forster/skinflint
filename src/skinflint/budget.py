@@ -236,9 +236,9 @@ class Budget:
 
     def admit(self, record: Record, info: RequestInfo) -> Decision:
         """Check every applicable rule and insert the ledger row, atomically."""
-        now = self.clock()
         warnings: list[str] = []
         with self.store.immediate() as txn:
+            now = self.clock()
             res = self.reservation(info, txn)
             if res is None:
                 msg = (

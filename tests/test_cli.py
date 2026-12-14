@@ -125,7 +125,7 @@ def test_parse_time():
     assert cli.parse_time("2w", now) == now - 14 * 86400
     assert cli.parse_time("all", now) is None
     assert cli.parse_time("2026-10-01") == time.mktime((2026, 10, 1, 0, 0, 0, 0, 0, -1))
-    for bad in ("5y", "h", "-3d", "2026-13-01"):
+    for bad in ("5y", "h", "-3d", "2026-13-01", "infh", "nanm", "-infd"):
         with pytest.raises(cli.CliError):
             cli.parse_time(bad, now)
 
@@ -139,6 +139,8 @@ def test_no_ledger_yet(capsys, home):
     assert code == 0 and json.loads(out)["rows"] == []
     code, out, _ = run(capsys, "sessions", "--json")
     assert json.loads(out) == []
+    code, out, err = run(capsys, "diff", "1", "2", "--json")
+    assert code == 1 and out == "" and "no request #1" in err
     assert not (home / "skinflint.db").exists()
 
 
@@ -267,6 +269,9 @@ def test_prices(capsys, home):
     assert data["model"] == "claude-sonnet-5-5" and data["match"].startswith("normalised")
     code, out, _ = run(capsys, "prices", "claude-sonnet-5-5-preview", "--json")
     assert "prefix" in json.loads(out)["match"]
+    code, out, _ = run(capsys, "prices", "us.anthropic.claude-sonnet-5-5-beta-v1:0", "--json")
+    data = json.loads(out)
+    assert data["model"] == "claude-sonnet-5-5" and "prefix" in data["match"]
     code, out, _ = run(capsys, "prices", "totally-unknown", "--json")
     assert json.loads(out)["match"].startswith("unknown model")
     (home / "config.toml").write_text('[limits]\nunknown_model = "block"\n', encoding="utf-8")
@@ -464,3 +469,72 @@ def test_run_usage(capsys, home):
     assert code == 2 and "give a command" in err
     code, _, err = run(capsys, "run", "--", "definitely-not-a-command-xyz")
     assert code == 127 and "command not found" in err
+
+
+async def test_run_parallel_default_scopes_do_not_collide(home, upstream, capsys):
+    # Two `skinflint run` invocations started together must get distinct scopes and caps.
+    write_upstream_config(home, upstream)
+    argv = ["run", "--cap", "0", "--", sys.executable, "-c", CHILD]
+    codes = await asyncio.gather(
+        asyncio.to_thread(cli.main, argv),
+        asyncio.to_thread(cli.main, argv),
+    )
+    capsys.readouterr()
+    assert codes == [4, 4]
+    with Store.open_readonly(home / "skinflint.db") as store:
+        scopes = {r.scope for r in store.records()}
+    assert len(scopes) == 2 and all(s.startswith("run-") for s in scopes)
+
+
+def test_check_port_accepts_empty_host():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        port = s.getsockname()[1]
+        with pytest.raises(cli.CliError, match="already in use"):
+            cli.check_port("", port)
+        with pytest.raises(cli.CliError, match="already in use"):
+            cli.check_port("0.0.0.0", port)
+    cli.check_port("", port)
+
+
+def test_check_port_wildcard_probes_loopback_under_bsd_reuseaddr(monkeypatch):
+    # Simulates BSD/macOS where SO_REUSEADDR lets 0.0.0.0 bind alongside a live 127.0.0.1
+    # listener: check_port must still detect the conflict on loopback.
+    import errno
+
+    bound: list[tuple[int, tuple]] = []
+
+    class FakeSock:
+        def __init__(self, family, kind, proto):
+            self.family = family
+
+        def setsockopt(self, level, opt, val):
+            pass
+
+        def bind(self, addr):
+            bound.append((self.family, addr))
+            if addr[0] == "127.0.0.1":
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+
+        def close(self):
+            pass
+
+    monkeypatch.delattr(socket, "SO_EXCLUSIVEADDRUSE", raising=False)
+    monkeypatch.setattr(socket, "socket", FakeSock)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::", 8787, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("0.0.0.0", 8787)),
+        ],
+    )
+    with pytest.raises(cli.CliError, match="already in use"):
+        cli.check_port("", 8787)
+    assert bound == [
+        (socket.AF_INET6, ("::", 8787, 0, 0)),
+        (socket.AF_INET6, ("::1", 8787, 0, 0)),
+        (socket.AF_INET, ("0.0.0.0", 8787)),
+        (socket.AF_INET, ("127.0.0.1", 8787)),
+    ]

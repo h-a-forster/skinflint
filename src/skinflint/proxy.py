@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import sys
 import threading
@@ -87,9 +88,11 @@ class Proxy:
         self.cpu = ThreadPoolExecutor(max_workers=2, thread_name_prefix="skinflint-profile")
         self.http: aiohttp.ClientSession | None = None
         self.in_flight: set[int] = set()  # ledger ids of unsettled calls, for heartbeats
+        self._profiling: set[Future] = set()  # background segmentation futures not yet saved
+        self._profiling_lock = threading.Lock()
         self.beat: asyncio.Task[None] | None = None
         self.diagnostics = cfg.cache_diagnostics
-        self.last_message: OrderedDict[tuple[str, str | None], str] = OrderedDict()
+        self.last_message: OrderedDict[tuple[str, str | None], tuple[float, str]] = OrderedDict()
         # Per conversation: (arrival ts, reported usage, pre-flight prompt estimate) of the
         # last request the provider reported usage for; see Call.prompt_estimate.
         self.last_prompt: OrderedDict[tuple[str | None, ...], tuple[float, Usage, int]] = (
@@ -135,11 +138,22 @@ class Proxy:
     def profile(self, provider: Provider, endpoint: Endpoint, data: dict[str, Any]) -> Future:
         """Segment the request body in the background; the future yields its segments."""
         try:
-            return self.cpu.submit(segments.segment, provider, endpoint, data)
+            future = self.cpu.submit(segments.segment, provider, endpoint, data)
         except RuntimeError:  # shutting down
-            future: Future = Future()
+            future = Future()
             future.set_result(None)
             return future
+        with self._profiling_lock:
+            self._profiling.add(future)
+        return future
+
+    def done_profile(self, future: Future) -> None:
+        with self._profiling_lock:
+            self._profiling.discard(future)
+
+    def has_pending_profiles(self) -> bool:
+        with self._profiling_lock:
+            return bool(self._profiling)
 
     async def heartbeat(self) -> None:
         """Every HEARTBEAT_INTERVAL, mark the ledger rows of requests still in flight as
@@ -206,7 +220,7 @@ class Proxy:
 
         endpoint = adapter.endpoint(request.method, path)
         if endpoint is None:
-            if request.method == "POST" and not path.startswith(FREE_POSTS):
+            if request.method == "POST" and not is_free_post(path):
                 refusal = self.refuse_unmetered(adapter, path)
                 if refusal is not None:
                     return refusal
@@ -254,7 +268,7 @@ class Proxy:
         raw: bytes,
     ) -> web.StreamResponse:
         provider = adapter.provider
-        started = time.time()
+        started_mono = time.monotonic()
         try:
             data, info, fp, thread = await asyncio.to_thread(prepare, adapter, endpoint, raw)
         except Exception as e:  # noqa: BLE001 - unparseable bodies go upstream untouched
@@ -264,6 +278,7 @@ class Proxy:
             log.warning("could not parse %s request body (%s); forwarding unmetered", path, e)
             return await self.passthrough(request, provider, target, raw)
 
+        started = time.time()
         headers = request.headers
         session = headers.get("x-skinflint-session") or adapter.session_hint(headers, data)
         agent_id = headers.get("x-claude-code-agent-id")
@@ -306,6 +321,7 @@ class Proxy:
             decision.record_id,
             self.profile(provider, endpoint, data),
             raw if self.cfg.store_bodies else None,
+            started_mono=started_mono,
         )
         # The conversation a cache-diagnostics comparison runs against. The first message
         # identifies it: it survives tool and system changes (which are what we want the API
@@ -353,6 +369,10 @@ class Proxy:
             body = raw if new is None else await asyncio.to_thread(encode, new)
             upstream = await self.send(request, provider, target, body)
             if injected_diag and upstream.status == 400:
+                call.ttft = time.monotonic() - call.started_mono
+                limits = adapter.ratelimit_headers(upstream.headers)
+                if limits:
+                    self.submit(self.store.save_ratelimit, provider, limits, time.time())
                 async with upstream:
                     rejected = await upstream.read()
                 if b"diagnostics" not in rejected:
@@ -363,7 +383,7 @@ class Proxy:
                 body = raw if new is None else await asyncio.to_thread(encode, new)
                 upstream = await self.send(request, provider, target, body)
             async with upstream:
-                call.ttft = time.time() - call.record.ts
+                call.ttft = time.monotonic() - call.started_mono
                 limits = adapter.ratelimit_headers(upstream.headers)
                 if limits:
                     self.submit(self.store.save_ratelimit, provider, limits, time.time())
@@ -396,7 +416,8 @@ class Proxy:
             and self.cfg.upstreams[provider] == FIRST_PARTY[provider]
             and "diagnostics" not in data
         ):
-            previous = self.last_message.get(conversation)
+            saved = self.last_message.get(conversation)
+            previous = saved[1] if saved is not None else None
         new = adapter.rewrite_request(
             endpoint,
             data,
@@ -409,10 +430,15 @@ class Proxy:
         injected_diag = "diagnostics" in new and "diagnostics" not in data
         return new, injected_usage, injected_diag
 
-    def remember(self, conversation: tuple[str, str | None] | None, message_id: str | None) -> None:
+    def remember(
+        self, conversation: tuple[str, str | None] | None, ts: float, message_id: str | None
+    ) -> None:
         if conversation is None or not message_id:
             return
-        remember_bounded(self.last_message, conversation, message_id)
+        current = self.last_message.get(conversation)
+        if current is not None and current[0] > ts:
+            return
+        remember_bounded(self.last_message, conversation, (ts, message_id))
 
     def remember_prompt(
         self, key: tuple[str | None, ...] | None, ts: float, usage: Usage, est_tokens: int
@@ -459,6 +485,8 @@ class Call:
         record_id: int,
         segs: Future,
         body: bytes | None,
+        *,
+        started_mono: float | None = None,
     ) -> None:
         self.proxy = proxy
         self.request = request
@@ -466,9 +494,10 @@ class Call:
         self.record_id = record_id
         self.segs = segs
         self.body = body
+        self.started_mono = time.monotonic() if started_mono is None else started_mono
         self.ttft: float | None = None
         self.settled = False
-        self.conversation: tuple[str, str] | None = None
+        self.conversation: tuple[str, str | None] | None = None
         self.cache_key: tuple[str | None, ...] | None = None  # see Proxy.last_prompt
         self.est_prompt_tokens = 0  # pre-flight estimate
         self.max_prompt_tokens = 0  # conservative bound, for streams cut off before usage
@@ -518,34 +547,52 @@ class Call:
                 if out:
                     await to_client(resp.write(out))
             if metering:
-                tail = tracker.close()
+                try:
+                    tail = tracker.close()
+                except Exception as e:  # noqa: BLE001
+                    metering, tail, error = False, b"", f"meter failed: {e}"
                 if tail:
                     await to_client(resp.write(tail))
+            # Settle before write_eof so the client's next request sees the released
+            # reservation and real cost ahead of it on the single-worker ledger queue.
+            if metering:
+                if not tracker.finished:
+                    state, error = State.ERROR, error or tracker.error or "stream ended early"
+                elif tracker.error:
+                    state, error = State.ERROR, tracker.error
+            self.settle_from(tracker, state, upstream.status, error)
             await to_client(resp.write_eof())
         except ClientGone:
             # Clients may hang up once they have the terminal event (Codex does): that is a
             # complete response, not an abort.
-            if not (metering and tracker.finished):
-                state, error = State.ABORTED, "client disconnected"
+            if not self.settled:
+                if not (metering and tracker.finished):
+                    state, error = State.ABORTED, "client disconnected"
+                elif tracker.error:
+                    state, error = State.ERROR, tracker.error
+                self.settle_from(tracker, state, upstream.status, error)
             upstream.close()
         except asyncio.CancelledError:
             upstream.close()
-            finished = metering and tracker.finished
-            self.settle_from(
-                tracker,
-                State.OK if finished else State.ABORTED,
-                upstream.status,
-                None if finished else "cancelled",
-            )
+            if not self.settled:
+                finished = metering and tracker.finished
+                if finished and tracker.error:
+                    c_state, c_err = State.ERROR, tracker.error
+                elif finished:
+                    c_state, c_err = State.OK, None
+                else:
+                    c_state, c_err = State.ABORTED, "cancelled"
+                self.settle_from(tracker, c_state, upstream.status, c_err)
             raise
         except UPSTREAM_ERRORS as e:
-            state, error = State.ERROR, f"upstream stream failed: {e!r}"
+            if not self.settled:
+                self.settle_from(
+                    tracker,
+                    State.ERROR,
+                    upstream.status,
+                    f"upstream stream failed: {e!r}",
+                )
             drop_client(self.request)
-        if state is State.OK and not tracker.finished:
-            state, error = State.ERROR, error or tracker.error or "stream ended early"
-        elif state is State.OK and tracker.error:
-            state, error = State.ERROR, tracker.error
-        self.settle_from(tracker, state, upstream.status, error)
         return resp
 
     def settle_from(
@@ -626,8 +673,8 @@ class Call:
         rec.upstream_id = upstream_id
         rec.error = error
         rec.cache_miss_reason, rec.cache_missed_tokens = diag
-        rec.duration_ms = int((time.time() - rec.ts) * 1000)
-        rec.ttft_ms = int(self.ttft * 1000) if self.ttft is not None else None
+        rec.duration_ms = max(0, int((time.monotonic() - self.started_mono) * 1000))
+        rec.ttft_ms = max(0, int(self.ttft * 1000)) if self.ttft is not None else None
         try:
             rec.cost_usd, rec.cost_estimated = proxy.pricing.cost(rec.provider, priced, rec.usage)
             rec.cost_estimated = rec.cost_estimated or estimated
@@ -637,25 +684,38 @@ class Call:
         rec.reserved_usd = 0.0
         rec.reserved_tokens = 0
         if state is State.OK:
-            proxy.remember(self.conversation, upstream_id)
+            proxy.remember(self.conversation, rec.ts, upstream_id)
         if not estimated:
             proxy.remember_prompt(self.cache_key, rec.ts, rec.usage, self.est_prompt_tokens)
-        self.segs.add_done_callback(self.write)
+        if self.segs.done():
+            self.write(self.segs)
+        else:
+            proxy.submit(proxy.store.finish, self.record_id, rec, None, self.body)
+            self.segs.add_done_callback(self.write_profile)
         log_record(rec)
 
-    def write(self, future: Future) -> None:
-        """Queue the ledger update once segmentation is done (runs on whichever thread
-        completes the future)."""
-        rec = self.record
-        segs: list[Segment] | None
+    def _extract_segments(self, future: Future) -> list[Segment] | None:
         try:
             segs = future.result()
-            if segs is not None and rec.usage.prompt_tokens:
-                segments.calibrate(segs, rec.usage.prompt_tokens)
+            if segs is not None and self.record.usage.prompt_tokens:
+                segments.calibrate(segs, self.record.usage.prompt_tokens)
+            return segs
         except Exception as e:  # noqa: BLE001 - a profile is optional; the ledger row is not
             log.warning("could not profile request %s: %s", self.record_id, e)
-            segs = None
-        self.proxy.submit(self.proxy.store.finish, self.record_id, rec, segs, self.body)
+            return None
+
+    def write(self, future: Future) -> None:
+        """Queue the settled row and profile together when segmentation is already done."""
+        segs = self._extract_segments(future)
+        self.proxy.submit(self.proxy.store.finish, self.record_id, self.record, segs, self.body)
+        self.proxy.done_profile(future)
+
+    def write_profile(self, future: Future) -> None:
+        """Queue the profile once background segmentation finishes for an already-settled row."""
+        segs = self._extract_segments(future)
+        if segs is not None:
+            self.proxy.submit(self.proxy.store.save_profile, self.record_id, segs)
+        self.proxy.done_profile(future)
 
 
 # -- helpers -------------------------------------------------------------------------------
@@ -670,6 +730,36 @@ def remember_bounded(cache: OrderedDict[Any, Any], key: Any, value: Any) -> None
         cache.popitem(last=False)
 
 
+def is_free_post(path: str) -> bool:
+    """True for free token-counting POST endpoints that stay open when unmetered = 'block'."""
+    norm = path.rstrip("/")
+    return norm in FREE_POSTS or norm.endswith("/responses/input_tokens")
+
+
+def first_thread_item(endpoint: Endpoint, data: dict[str, Any]) -> Any:
+    """The first non-system item of a conversation array, used to separate unrelated
+    conversations that share tools and a system prompt."""
+    if endpoint is Endpoint.RESPONSES:
+        inp = data.get("input")
+        if not isinstance(inp, list):
+            return None
+        for item in inp:
+            if isinstance(item, dict) and item.get("role") in ("system", "developer"):
+                continue
+            return item
+        return None
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return None
+    if endpoint is Endpoint.CHAT:
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") in ("system", "developer"):
+                continue
+            return msg
+        return None
+    return messages[0] if messages else None
+
+
 def prepare(
     adapter: Adapter, endpoint: Endpoint, raw: bytes
 ) -> tuple[dict[str, Any], RequestInfo, str, str | None]:
@@ -680,10 +770,10 @@ def prepare(
         raise ValueError("body is not a JSON object")
     info = adapter.parse_request(endpoint, data)
     head = segments.segment(adapter.provider, endpoint, agent_head(endpoint, data))
-    messages = data.get("messages")
+    first = first_thread_item(endpoint, data)
     thread = None
-    if isinstance(messages, list) and messages:
-        text = segments.canonical(messages[0])
+    if first is not None:
+        text = segments.canonical(first)
         digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
         thread = "m:" + digest[:16]
     return data, info, segments.fingerprint(head), thread
@@ -906,16 +996,29 @@ async def _serve(
         await runner.setup()
         try:
             sites: list[web.BaseSite]
+            socks: list[socket.socket] = []
             if sys.platform == "win32":
-                sites = [web.SockSite(runner, s) for s in _listen_sockets(cfg.host, cfg.port)]
+                socks = _listen_sockets(cfg.host, cfg.port)
+                sites = [web.SockSite(runner, s) for s in socks]
             else:
                 sites = [web.TCPSite(runner, cfg.host, cfg.port, reuse_address=reuse_address())]
-            for site in sites:
-                await site.start()
+            started_sites = 0
+            try:
+                for site in sites:
+                    await site.start()
+                    started_sites += 1
+            except BaseException:
+                for sock in socks[started_sites:]:
+                    sock.close()
+                raise
             port = runner.addresses[0][1] if runner.addresses else cfg.port
             stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            if ready is None and sys.platform != "win32" and hasattr(signal, "SIGTERM"):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(signal.SIGTERM, stop.set)
             if holder is not None:
-                holder.update(port=port, stop=stop, loop=asyncio.get_running_loop())
+                holder.update(port=port, stop=stop, loop=loop)
             if ready is not None:
                 ready.set()
             await stop.wait()
@@ -955,7 +1058,8 @@ def embedded(cfg: Config) -> Iterator[str]:
     try:
         yield f"http://{host}:{holder['port']}"
     finally:
-        holder["loop"].call_soon_threadsafe(holder["stop"].set)
+        with contextlib.suppress(RuntimeError):
+            holder["loop"].call_soon_threadsafe(holder["stop"].set)
         thread.join(timeout=10)
         if errors:
             raise errors[0]

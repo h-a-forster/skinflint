@@ -269,7 +269,7 @@ def _table(data: dict[str, Any], key: str) -> dict[str, Any]:
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool)
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _str(table: dict[str, Any], key: str, default: str, where: str) -> str:

@@ -107,7 +107,12 @@ class Harness:
 
     async def records(self) -> list[Record]:
         """All ledger rows once no request is pending and the write queue has drained."""
-        await wait_for(lambda: all(r.state is not State.PENDING for r in self.store.records()))
+        await wait_for(
+            lambda: (
+                not self.proxy.has_pending_profiles()
+                and all(r.state is not State.PENDING for r in self.store.records())
+            )
+        )
         await self.proxy.run_db(lambda: None)
         return self.store.records()
 
@@ -1229,3 +1234,238 @@ async def test_diagnostics_follow_the_conversation_across_tool_changes(h, first_
     side = msg_body(messages=[{"role": "user", "content": "summarise the session"}])
     assert await send(side) == {"previous_message_id": None}
     assert await send(msg_body()) == {"previous_message_id": "msg_0002"}
+
+
+async def test_settlement_releases_reservation_while_profiling_is_still_running(make, monkeypatch):
+    # A slow segmentation job on the CPU pool must not leave a finished request's reservation
+    # blocking the client's very next request, and save_profile must preserve store_bodies.
+    import threading
+
+    from skinflint import segments as seg_mod
+
+    gate = threading.Event()
+    started = threading.Event()
+    real_segment = seg_mod.segment
+
+    def slow_segment(provider, endpoint, body):
+        # prepare() calls segment() on agent_head (no messages); profile() passes messages.
+        if body.get("messages"):
+            started.set()
+            gate.wait(timeout=5)
+        return real_segment(provider, endpoint, body)
+
+    monkeypatch.setattr(seg_mod, "segment", slow_segment)
+    body = msg_body(stream_=False, max_tokens=1000)
+    h = await make(reserve="worst_case", store_bodies=True)
+    from skinflint.providers import ADAPTERS
+
+    req = ADAPTERS[Provider.ANTHROPIC].parse_request(Endpoint.MESSAGES, body)
+    res_usd, _ = h.proxy.budget.reservation(req)
+    # Cap fits one worst-case reservation plus actual tiny cost, never two reservations at once.
+    h.proxy.budget.rules = [BudgetRule(name="tight", usd=res_usd * 1.2)]
+    tiny = {"input_tokens": 10, "output_tokens": 5}
+    h.fake.reply(Reply(body=anthropic_json(usage=tiny)), Reply(body=anthropic_json(usage=tiny)))
+
+    try:
+        r1 = await h.messages(body)
+        assert r1.status == 200
+        await r1.read()
+        assert started.wait(timeout=2)
+        # Profiling for r1 is still blocked on `gate`, yet r2 must be admitted immediately.
+        r2 = await h.messages(body)
+        assert r2.status == 200
+        await r2.read()
+    finally:
+        gate.set()
+
+    recs = await h.records()
+    assert [r.state for r in recs] == [State.OK, State.OK]
+    for rec in recs:
+        assert h.store.segments(rec.id)
+        assert h.store.body(rec.id) == json.dumps(body).encode()
+
+
+async def test_sequential_streams_under_tight_worst_case_cap_never_self_block(make):
+    # Streaming responses must settle before EOF reaches the client so immediate follow-up
+    # turns do not race against their own finished reservation.
+    body = msg_body(stream_=True, max_tokens=2000)
+    h = await make(reserve="worst_case")
+    from skinflint.providers import ADAPTERS
+
+    req = ADAPTERS[Provider.ANTHROPIC].parse_request(Endpoint.MESSAGES, body)
+    res_usd, _ = h.proxy.budget.reservation(req)
+    h.proxy.budget.rules = [BudgetRule(name="tight", usd=res_usd * 1.15)]
+    small_usage = {
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "output_tokens": 5,
+    }
+    h.fake.reply(*[stream(anthropic_events(usage=small_usage)) for _ in range(6)])
+    for _ in range(6):
+        resp = await h.messages(body)
+        assert resp.status == 200
+        await resp.read()
+    recs = await h.records()
+    assert len(recs) == 6 and all(r.state is State.OK for r in recs)
+
+
+async def test_stream_meter_close_and_feed_failure_still_relay_cleanly(make, monkeypatch):
+    from skinflint.providers import ADAPTERS
+
+    events = anthropic_events()
+    expected = b"".join(events)
+
+    class BrokenClose:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            raise RuntimeError("close boom")
+
+    class BrokenFeed(BrokenClose):
+        def feed(self, chunk):
+            raise RuntimeError("feed boom")
+
+    h = await make()
+    adapter = ADAPTERS[Provider.ANTHROPIC]
+    orig = adapter.stream_tracker
+    wrappers = iter([BrokenClose, BrokenFeed])
+    monkeypatch.setattr(adapter, "stream_tracker", lambda ep, inj: next(wrappers)(orig(ep, inj)))
+
+    for _ in range(2):
+        h.fake.reply(stream(events))
+        resp = await h.messages()
+        assert resp.status == 200
+        assert await resp.read() == expected
+    recs = await h.records()
+    assert [r.state for r in recs] == [State.OK, State.OK]
+    assert all("meter failed" in (r.error or "") for r in recs)
+
+
+async def test_cancelled_after_response_failed_is_recorded_as_error(make):
+    h = await make(handler_cancellation=True)
+    h.fake.reply(
+        stream(
+            responses_events(terminal="response.failed") + [b": keep-alive\n\n"] * 50, delay=0.02
+        )
+    )
+    resp = await h.post("/responses", {"model": "gpt-5.5", "input": "hi", "stream": True})
+    seen = b""
+    while b"response.failed" not in seen or not seen.endswith(b"\n\n"):
+        seen += await resp.content.readany()
+    resp.close()
+    await wait_for(lambda: h.fake.disconnects == 1 and h.fake.active == 0)
+    (rec,) = await h.records()
+    assert rec.state is State.ERROR and rec.error and "failed" in rec.error
+
+
+async def test_sessionless_chat_with_system_prompt_and_responses_list_isolate_cache(make):
+    h = await make()
+    # 1) Chat Completions: shared system message must not collapse distinct user threads.
+    chat_usage = {"prompt_tokens": 40_000, "completion_tokens": 100, "total_tokens": 40_100}
+    system = {"role": "system", "content": "You are a careful coding agent."}
+    first_a = [system, {"role": "user", "content": "alpha " * 40_000}]
+    h.fake.reply(stream(chat_events(usage=chat_usage)))
+    await (await h.post("/v1/chat/completions", chat_body(messages=first_a))).read()
+
+    async def abort_chat(messages: list[dict]) -> Record:
+        h.fake.reply(stream(chat_events(deltas=500), delay=0.01))
+        resp = await h.post("/v1/chat/completions", chat_body(messages=messages))
+        await read_until(resp, b'"content"', 20)
+        resp.close()
+        await wait_for(lambda: h.fake.active == 0)
+        return (await h.records())[-1]
+
+    other = await abort_chat([system, {"role": "user", "content": "beta " * 40_000}])
+    assert other.usage.cache_read == 0
+    same = await abort_chat([*first_a, {"role": "user", "content": "follow up"}])
+    assert same.usage.cache_read == 40_000 // 128 * 128
+
+    # 2) Responses API: input list threads are tracked across turns and isolated per first item.
+    resp_usage = {
+        "input_tokens": 30_000,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 50,
+        "total_tokens": 30_050,
+    }
+    inp_a = [
+        {"type": "message", "role": "developer", "content": "Follow rules."},
+        {"type": "message", "role": "user", "content": "gamma " * 30_000},
+    ]
+    h.fake.reply(stream(responses_events(usage=resp_usage)))
+    await (
+        await h.post("/v1/responses", {"model": "gpt-5.4", "input": inp_a, "stream": True})
+    ).read()
+
+    async def abort_resp(inp: list[dict]) -> Record:
+        h.fake.reply(stream(responses_events(deltas=500), delay=0.01))
+        resp = await h.post("/v1/responses", {"model": "gpt-5.4", "input": inp, "stream": True})
+        await read_until(resp, b"output_text.delta", 20)
+        resp.close()
+        await wait_for(lambda: h.fake.active == 0)
+        return (await h.records())[-1]
+
+    other_r = await abort_resp(
+        [
+            {"type": "message", "role": "developer", "content": "Follow rules."},
+            {"type": "message", "role": "user", "content": "delta " * 30_000},
+        ]
+    )
+    assert other_r.usage.cache_read == 0
+    same_r = await abort_resp([*inp_a, {"type": "message", "role": "user", "content": "next"}])
+    assert same_r.usage.cache_read == 30_000 // 128 * 128
+
+
+async def test_out_of_order_settlement_keeps_newest_previous_message_id(h, first_party):
+    # Request 1 arrives first and settles slowly (msg_old); request 2 arrives second and
+    # finishes first (msg_new). Request 3 must link to msg_new, not the older msg_old.
+    headers = {"x-claude-code-session-id": "S", "x-claude-code-agent-id": "A"}
+    h.fake.reply(
+        stream(anthropic_events(MODEL, "msg_old"), head_delay=0.25),
+        stream(anthropic_events(MODEL, "msg_new"), head_delay=0.02),
+    )
+
+    async def send_delayed(delay: float):
+        if delay:
+            await asyncio.sleep(delay)
+        resp = await h.messages(headers=headers)
+        await resp.read()
+
+    await asyncio.gather(send_delayed(0.0), send_delayed(0.03))
+    await h.records()
+    resp = await h.messages(headers=headers)
+    await resp.read()
+    assert h.fake.requests[-1].json()["diagnostics"] == {"previous_message_id": "msg_new"}
+
+
+async def test_diagnostics_non_diagnostics_400_records_ttft_and_ratelimits(h, first_party):
+    reply = error_reply(
+        400,
+        "max_tokens: too large",
+        "invalid_request_error",
+        headers={"anthropic-ratelimit-unified-5h-utilization": "0.33"},
+    )
+    h.fake.reply(reply)
+    resp = await h.messages(headers={"x-claude-code-session-id": "S"})
+    assert resp.status == 400
+    await resp.read()
+    (rec,) = await h.records()
+    assert rec.ttft_ms is not None and rec.ttft_ms >= 0
+    assert h.store.ratelimit(Provider.ANTHROPIC)[1] == {
+        "anthropic-ratelimit-unified-5h-utilization": "0.33"
+    }
+
+
+async def test_unmetered_block_free_post_path_matching(make):
+    h = await make(unmetered="block", budgets=[BudgetRule(name="daily", usd=10)])
+    # Bare Codex/OpenAI token-count path stays open; a prefix-spoofed path is blocked.
+    h.fake.reply(Reply(body=b'{"input_tokens": 42}'))
+    resp = await h.post("/responses/input_tokens", {"model": "gpt-5.4", "input": "hi"})
+    assert resp.status == 200
+    resp = await h.post("/v1/messages/count_tokens/extra", msg_body(), ANTHROPIC_HEADERS)
+    assert resp.status == 402
+    assert [r.path for r in h.fake.requests] == ["/responses/input_tokens"]

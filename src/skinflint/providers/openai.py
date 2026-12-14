@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping
 from types import EllipsisType
 from typing import Any
@@ -25,7 +24,6 @@ from skinflint.providers.base import (
 )
 from skinflint.sse import SSEEvent, SSEParser
 
-_USAGE_NULL = re.compile(r'"usage"\s*:\s*null')
 _RESPONSE_EVENTS = frozenset(
     {
         "response.created",
@@ -106,7 +104,7 @@ class ChatStreamTracker(_Tracker):
         try:
             events = self._parser.feed(chunk)
         except Exception:
-            return chunk if not self._strip else b""
+            return chunk
         if not self._strip:
             for ev in events:
                 self._handle(ev)
@@ -134,16 +132,9 @@ class ChatStreamTracker(_Tracker):
             if not isinstance(obj, dict):
                 return False
             self._count(obj.get("choices"))
-            wanted = (
-                self.model is None
-                or ('"usage"' in data and not _USAGE_NULL.search(data))
-                or '"error"' in data
-            )
-            if not wanted:
-                return False
+            self._note(obj)
             if obj.get("error"):
                 self.error = error_message(obj["error"])
-            self._note(obj)
             usage = obj.get("usage")
             if isinstance(usage, dict):
                 self.usage = openai_usage(usage, self._service_tier)
