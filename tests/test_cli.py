@@ -493,3 +493,48 @@ def test_check_port_accepts_empty_host():
         port = s.getsockname()[1]
         with pytest.raises(cli.CliError, match="already in use"):
             cli.check_port("", port)
+        with pytest.raises(cli.CliError, match="already in use"):
+            cli.check_port("0.0.0.0", port)
+    cli.check_port("", port)
+
+
+def test_check_port_wildcard_probes_loopback_under_bsd_reuseaddr(monkeypatch):
+    # Simulates BSD/macOS where SO_REUSEADDR lets 0.0.0.0 bind alongside a live 127.0.0.1
+    # listener: check_port must still detect the conflict on loopback.
+    import errno
+
+    bound: list[tuple[int, tuple]] = []
+
+    class FakeSock:
+        def __init__(self, family, kind, proto):
+            self.family = family
+
+        def setsockopt(self, level, opt, val):
+            pass
+
+        def bind(self, addr):
+            bound.append((self.family, addr))
+            if addr[0] == "127.0.0.1":
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+
+        def close(self):
+            pass
+
+    monkeypatch.delattr(socket, "SO_EXCLUSIVEADDRUSE", raising=False)
+    monkeypatch.setattr(socket, "socket", FakeSock)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::", 8787, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("0.0.0.0", 8787)),
+        ],
+    )
+    with pytest.raises(cli.CliError, match="already in use"):
+        cli.check_port("", 8787)
+    assert bound == [
+        (socket.AF_INET6, ("::", 8787, 0, 0)),
+        (socket.AF_INET6, ("::1", 8787, 0, 0)),
+        (socket.AF_INET, ("0.0.0.0", 8787)),
+        (socket.AF_INET, ("127.0.0.1", 8787)),
+    ]

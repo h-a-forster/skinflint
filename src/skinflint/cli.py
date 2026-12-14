@@ -202,11 +202,10 @@ def check_port(host: str, port: int) -> None:
         )
     except OSError as e:
         raise CliError(f"cannot resolve host {host!r}: {e}") from None
-    seen: set[tuple[int, str]] = set()
-    for family, kind, proto, _, addr in infos:
-        if (family, addr[0]) in seen:
-            continue
-        seen.add((family, addr[0]))
+
+    def probe(
+        family: int, kind: int, proto: int, addr: tuple[Any, ...], *, extra: bool = False
+    ) -> None:
         sock = socket.socket(family, kind, proto)
         try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -225,9 +224,23 @@ def check_port(host: str, port: int) -> None:
                     f"port {port} on {host or '*'} is already in use; "
                     "stop the other process or pass --port"
                 ) from None
+            if extra:
+                return
             raise CliError(f"cannot listen on {host or '*'}:{port}: {e}") from None
         finally:
             sock.close()
+
+    loopback = {"0.0.0.0": "127.0.0.1", "::": "::1"}
+    seen: set[tuple[int, str]] = set()
+    for family, kind, proto, _, addr in infos:
+        if (family, addr[0]) in seen:
+            continue
+        seen.add((family, addr[0]))
+        probe(family, kind, proto, addr)
+        # On BSD/macOS, SO_REUSEADDR lets a wildcard bind succeed beside an active loopback
+        # listener (which would then steal local traffic); probe loopback as well.
+        if not hasattr(socket, "SO_EXCLUSIVEADDRUSE") and addr[0] in loopback:
+            probe(family, kind, proto, (loopback[addr[0]], *addr[1:]), extra=True)
 
 
 # -- commands -------------------------------------------------------------------------------
