@@ -263,10 +263,11 @@ class Txn:
         BLOCKED, LOST and stale PENDING rows count nothing. A PENDING row is live until
         `pending_ttl` seconds after it was last seen in flight: its arrival, or its latest
         heartbeat (see Store.heartbeat)."""
-        live = f"(state = 'pending' AND {LAST_SEEN_SQL} >= {float(now - pending_ttl)!r})"
+        live = f"(state = 'pending' AND {LAST_SEEN_SQL} >= ?)"
         settled = f"state IN {SETTLED!r}"
+        cutoff = float(now - pending_ttl)
         where = ["1"]
-        args: list[Any] = []
+        args: list[Any] = [cutoff, cutoff, cutoff]
         for column, glob in (("scope", scope_glob), ("model", model_glob)):
             if glob != "*":  # a Python call per row, so skip it for the default
                 where.append(f"fnmatchcase({column}, ?)")
@@ -383,9 +384,11 @@ class Store:
             try:
                 yield Txn(self._conn)
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
-            self._conn.execute("COMMIT")
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
 
     @contextmanager
     def read(self) -> Iterator[Txn]:
@@ -395,7 +398,8 @@ class Store:
             try:
                 yield Txn(self._conn)
             finally:
-                self._conn.execute("COMMIT")
+                if self._conn.in_transaction:
+                    self._conn.execute("COMMIT")
 
     def insert(self, record: Record) -> int:
         with self.immediate() as txn:
@@ -431,6 +435,20 @@ class Store:
                     ),
                 )
 
+    def save_profile(self, record_id: int, segments: list[Segment]) -> None:
+        """Store calibrated segments for an already-settled row without clobbering body."""
+        blob = encode_segments(segments)
+        with self.immediate():
+            if not self._conn.execute(
+                "SELECT 1 FROM requests WHERE id = ?", (record_id,)
+            ).fetchone():
+                return
+            self._conn.execute(
+                "INSERT INTO profiles (request_id, segments, body) VALUES (?, ?, NULL) "
+                "ON CONFLICT(request_id) DO UPDATE SET segments = excluded.segments",
+                (record_id, blob),
+            )
+
     def mark_lost(self, older_than: float) -> int:
         """PENDING rows last seen in flight (arrival or latest heartbeat) before `older_than`
         become LOST."""
@@ -451,7 +469,8 @@ class Store:
             return 0
         with self.immediate():
             cur = self._conn.executemany(
-                "UPDATE requests SET duration_ms = CAST((? - ts) * 1000 AS INTEGER)"
+                "UPDATE requests SET duration_ms = MAX(COALESCE(duration_ms, 0), "
+                "CAST((? - ts) * 1000 AS INTEGER))"
                 " WHERE id = ? AND state = 'pending'",
                 rows,
             )

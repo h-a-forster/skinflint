@@ -1,5 +1,6 @@
 import sqlite3
 import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -376,3 +377,90 @@ def test_two_stores_concurrent_writes(tmp_path):
     finally:
         a.close()
         b.close()
+
+
+def test_save_profile_preserves_body_and_ignores_missing_row(store):
+    rid = store.insert(rec(state=State.PENDING))
+    store.finish(rid, rec(state=State.OK), None, body=b'{"raw":true}')
+    segs = [Segment("tools", "tool", "Bash", "tools: built-in", 10, "a" * 16)]
+    store.save_profile(rid, segs)
+    assert store.segments(rid) == segs
+    assert store.body(rid) == b'{"raw":true}'
+    # Missing / pruned row is a silent no-op (no foreign-key crash).
+    store.save_profile(999_999, segs)
+
+
+def test_heartbeat_ignores_backward_clock_step(store):
+    rid = store.insert(rec(state=State.PENDING, ts=NOW))
+    assert store.heartbeat([rid], NOW - 10) == 1
+    assert store.get(rid).duration_ms == 0
+    assert store.heartbeat([rid], NOW + 60) == 1
+    assert store.get(rid).duration_ms == 60_000
+    # A subsequent backward clock step must not shrink duration_ms.
+    assert store.heartbeat([rid], NOW + 30) == 1
+    assert store.get(rid).duration_ms == 60_000
+
+
+def test_immediate_handles_already_rolled_back_transaction(store):
+    with pytest.raises(RuntimeError, match="root cause"), store.immediate():
+        store._conn.execute("ROLLBACK")
+        raise RuntimeError("root cause")
+
+
+def test_spend_handles_infinite_pending_ttl(store):
+    store.insert(rec(state=State.PENDING, ts=NOW - 999_999, reserved_usd=1.25))
+    with store.read() as txn:
+        assert txn.spend(None, now=NOW, pending_ttl=float("inf")).usd == pytest.approx(1.25)
+
+
+def test_multiprocess_atomic_cap_enforcement(tmp_path):
+    """Two separate OS processes sharing one SQLite ledger enforce a single atomic cap."""
+    import subprocess
+    import sys
+
+    db = tmp_path / "mp.db"
+    Store(db).close()
+    worker = """
+import sys, time
+from pathlib import Path
+from skinflint.budget import Budget
+from skinflint.model import BudgetRule, Endpoint, Price, Provider, Record, RequestInfo, State
+from skinflint.store import Store
+
+class P:
+    def lookup(self, provider, model):
+        return Price(1.0, 2.0, 1.25, 2.0, 0.1), True
+    def max_cost(self, *a, **k):
+        return 1.0
+
+db, start_at = Path(sys.argv[1]), float(sys.argv[2])
+store = Store(db)
+budget = Budget([BudgetRule("cap", usd=5.0)], store, P())
+while time.time() < start_at:
+    time.sleep(0.005)
+allowed = 0
+for _ in range(10):
+    r = Record(time.time(), Provider.ANTHROPIC, Endpoint.MESSAGES, "default", "m", State.PENDING)
+    info = RequestInfo(Provider.ANTHROPIC, Endpoint.MESSAGES, "m", False, 10, 1_000_000)
+    if budget.admit(r, info).allowed:
+        allowed += 1
+store.close()
+print(allowed)
+"""
+    start_at = time.time() + 0.4
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker, str(db), str(start_at)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    outs = [p.communicate(timeout=30) for p in procs]
+    assert all(p.returncode == 0 for p in procs), outs
+    counts = [int(out.strip()) for out, _ in outs]
+    assert sum(counts) == 5
+    with Store(db) as s:
+        assert len(s.records(states=[State.PENDING])) == 5
+        assert len(s.records(states=[State.BLOCKED])) == 15
