@@ -117,8 +117,12 @@ class Pricing:
 
     def lookup(self, provider: Provider, model: str) -> tuple[Price | None, bool]:
         """(price, exact). Unknown models: the provider's fallback model, or None for 'block'."""
-        _, price, exact = self._resolve(provider, model)
+        _, price, exact = self.resolve(provider, model)
         return price, exact
+
+    def resolve(self, provider: Provider, model: str) -> tuple[str | None, Price | None, bool]:
+        """(matched model id, price, exact)."""
+        return self._resolve(provider, model)
 
     def _resolve(self, provider: Provider, model: str) -> tuple[str | None, Price | None, bool]:
         pd = self._p[provider]

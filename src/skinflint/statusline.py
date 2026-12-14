@@ -110,7 +110,9 @@ def render(stdin_text: str, now: float | None = None, config_path: Any = None) -
                     text = f"{_money(rule.spend.usd)}/{_limit(rule.rule.usd)}"
                 parts.append(f"{text} session")
                 hit = agg[0].usage.cache_hit_rate
-        midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+        midnight = datetime.fromtimestamp(now).replace(
+            hour=0, minute=0, second=0, microsecond=0, fold=0
+        )
         today = store.aggregate("provider", since=midnight.timestamp())
         day_cost = sum(a.cost_usd for a in today)
         day_rule = _tightest(statuses, "day", "all")
