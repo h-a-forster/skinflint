@@ -266,7 +266,7 @@ def _rates(
     for key in CACHE_KEYS:
         if key in raw:
             rates[key] = float(raw[key])
-        elif key == "cache_write_1h" and provider is Provider.OPENAI:
+        elif key == "cache_write_1h" and provider is Provider.OPENAI and "cache_write_5m" in raw:
             rates[key] = rates["cache_write_5m"]
         else:
             rates[key] = inp * ratios[key]

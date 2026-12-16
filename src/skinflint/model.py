@@ -60,8 +60,8 @@ class Usage:
     """
 
     input_tokens: int = 0  # uncached input, billed at the base input rate
-    cache_write_5m: int = 0
-    cache_write_1h: int = 0
+    cache_write_5m: int = 0  # short TTL cache writes (Anthropic 5m, OpenAI 30m)
+    cache_write_1h: int = 0  # long TTL cache writes (Anthropic 1h, OpenAI 12h)
     cache_read: int = 0
     output_tokens: int = 0  # includes reasoning / thinking tokens
     reasoning_tokens: int = 0  # subset of output_tokens; informational only
