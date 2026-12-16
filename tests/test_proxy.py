@@ -1629,7 +1629,7 @@ async def test_serve_subprocess_sigterm_settles_in_flight_stream(tmp_path, fake)
     port = free_port()
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        f'[server]\nhost = "127.0.0.1"\nport = {port}\ndb_path = "{db.as_posix()}"\n'
+        f'[server]\nhost = "127.0.0.1"\nport = {port}\n[storage]\npath = "{db.as_posix()}"\n'
         f'[upstream]\nanthropic = "{fake.url}"\nopenai = "{fake.url}"\n',
         encoding="utf-8",
     )
