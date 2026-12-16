@@ -64,13 +64,26 @@ def pricing() -> Pricing:
         # OpenAI gpt-5.4: 10k uncached at 2.5, 90k cached at 0.25, 1k out at 15
         # 25000 + 22500 + 15000 = 62500 -> $0.0625
         (OAI, "gpt-5.4", Usage(input_tokens=10_000, cache_read=90_000, output_tokens=1000), 0.0625),
-        # gpt-6-astra: 1k uncached at 10, 2k written at 12.5, 3k cached at 1, 100 out at 50
-        # 10000 + 25000 + 3000 + 5000 = 43000 -> $0.043
+        # gpt-6-astra: 1k in (10), 2k 30m write (12.5), 4k 12h write (25), 3k read (1), 100 out (50)
+        # 10000 + 25000 + 100000 + 3000 + 5000 = 143000 -> $0.143
         (
             OAI,
             "gpt-6-astra",
-            Usage(input_tokens=1000, cache_write_5m=2000, cache_read=3000, output_tokens=100),
-            0.043,
+            Usage(
+                input_tokens=1000,
+                cache_write_5m=2000,
+                cache_write_1h=4000,
+                cache_read=3000,
+                output_tokens=100,
+            ),
+            0.143,
+        ),
+        # gpt-6.1-sol long context (>272k): 30m write $5, 12h write $10, read $0.20, output $15
+        (
+            OAI,
+            "gpt-6.1-sol",
+            Usage(input_tokens=200_000, cache_write_5m=50_000, cache_write_1h=30_000),
+            (200_000 * 4.0 + 50_000 * 5.0 + 30_000 * 10.0) / 1e6,
         ),
         # gpt-5.4 has no write premium: writes at the input rate
         (OAI, "gpt-5.4", Usage(cache_write_5m=100_000), 0.25),
@@ -135,9 +148,9 @@ def test_max_cost(pricing):
         (200_000 * 1.0 + 100_000 * 2.5) / 1e6
     )
     assert pricing.max_cost(ANT, "claude-haiku-5-5", 100_000, 0, **std) == pytest.approx(0.02)
-    # OpenAI gpt-6-sol: write $2.50 > input $2
+    # OpenAI gpt-6-sol: 12h write $5 > 30m write $2.50 > input $2
     std = {"service_tier": "default"}
-    assert pricing.max_cost(OAI, "gpt-6-sol", 100_000, 0, **std) == pytest.approx(0.25)
+    assert pricing.max_cost(OAI, "gpt-6-sol", 100_000, 0, **std) == pytest.approx(0.50)
     assert pricing.max_cost(OAI, "gpt-5.4", 300_000, 1000, **std) == pytest.approx(
         (300_000 * 5 + 1000 * 22.5) / 1e6
     )
@@ -371,6 +384,15 @@ _PROMO_TABLE = {
         },
     }
 }
+
+
+def test_openai_override_preserves_30m_and_12h_write_ratios():
+    p = Pricing.load(overrides={"gpt-6-astra": {"input": 8.0, "output": 40.0}})
+    price, exact = p.lookup(OAI, "gpt-6-astra")
+    assert exact
+    assert price.cache_write_5m == pytest.approx(10.0)
+    assert price.cache_write_1h == pytest.approx(20.0)
+    assert price.cache_read == pytest.approx(0.8)
 
 
 def test_gpt_5_6_sol_standard_rates(pricing):

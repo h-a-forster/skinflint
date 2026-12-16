@@ -1469,3 +1469,204 @@ async def test_unmetered_block_free_post_path_matching(make):
     resp = await h.post("/v1/messages/count_tokens/extra", msg_body(), ANTHROPIC_HEADERS)
     assert resp.status == 402
     assert [r.path for r in h.fake.requests] == ["/responses/input_tokens"]
+
+
+async def test_openai_tiered_cache_write_billing_end_to_end(h):
+    usage = {
+        "input_tokens": 10_000,
+        "input_tokens_details": {
+            "cached_tokens": 3_000,
+            "cache_write_tokens": 6_000,
+            "cache_write_tokens_details": {
+                "ttl_30m_tokens": 2_000,
+                "ttl_12h_tokens": 4_000,
+            },
+        },
+        "output_tokens": 100,
+        "total_tokens": 10_100,
+    }
+    h.fake.reply(stream(responses_events(model="gpt-6-astra", usage=usage)))
+    resp = await h.post("/v1/responses", {"model": "gpt-6-astra", "input": "hi", "stream": True})
+    assert resp.status == 200
+    await resp.read()
+    (rec,) = await h.records()
+    assert rec.state is State.OK
+    assert (
+        rec.usage.input_tokens,
+        rec.usage.cache_read,
+        rec.usage.cache_write_5m,
+        rec.usage.cache_write_1h,
+        rec.usage.output_tokens,
+    ) == (1_000, 3_000, 2_000, 4_000, 100)
+    # gpt-6-astra: $10 in, $1 read, $12.50 30m write, $25 12h write, $50 out
+    expected = (1_000 * 10.0 + 3_000 * 1.0 + 2_000 * 12.5 + 4_000 * 25.0 + 100 * 50.0) / 1e6
+    assert rec.cost_usd == pytest.approx(expected)
+    assert not rec.cost_estimated
+
+
+async def test_cutoff_non_streaming_upstream_drop_settles_with_estimate(h):
+    # Turn 1 completes so the conversation has a cached prefix.
+    first_usage = {
+        "input_tokens": 40_000,
+        "input_tokens_details": {"cached_tokens": 38_000},
+        "output_tokens": 100,
+        "total_tokens": 40_100,
+    }
+    h.fake.reply(
+        Reply(
+            body=json.dumps(
+                {"id": "resp_1", "model": "gpt-5.4", "usage": first_usage, "output": []}
+            ).encode()
+        )
+    )
+    headers = {"session-id": "sess-nonstream", "content-type": "application/json"}
+    resp = await h.post(
+        "/v1/responses",
+        {"model": "gpt-5.4", "input": "hi " * 53_000, "stream": False},
+        headers,
+    )
+    assert resp.status == 200
+    await resp.read()
+
+    # Turn 2: upstream sends 200 headers + partial JSON body, then drops the connection.
+    partial = b'{"id":"resp_2","model":"gpt-5.4","output":[{"text":"' + b"x" * 1800
+    h.fake.reply(
+        Reply(chunks=[partial, b'"}]}'], content_type="application/json", disconnect_after=1)
+    )
+    resp2 = await h.post(
+        "/v1/responses",
+        {"model": "gpt-5.4", "input": "hi " * 54_000, "stream": False},
+        headers,
+    )
+    assert resp2.status == 502
+    recs = await h.records()
+    rec = recs[-1]
+    assert rec.state is State.ERROR and rec.status == 502
+    assert rec.cost_estimated and rec.cost_usd > 0
+    assert "usage estimated from" in (rec.error or "")
+    assert rec.usage.cache_read == 40_000 // 128 * 128
+    assert rec.usage.output_tokens >= len(partial) // 3
+
+
+async def test_truncated_non_streaming_json_body_settles_with_estimate(h):
+    partial = b'{"id":"msg_trunc","content":[{"type":"text","text":"' + b"a" * 900
+    h.fake.reply(Reply(body=partial, content_type="application/json"))
+    resp = await h.messages(msg_body(stream_=False))
+    assert resp.status == 200
+    assert await resp.read() == partial
+    (rec,) = await h.records()
+    assert rec.state is State.OK and rec.status == 200
+    assert rec.cost_estimated and rec.cost_usd > 0
+    assert "usage estimated from" in (rec.error or "")
+    assert rec.usage.prompt_tokens > 0
+    assert rec.usage.output_tokens >= len(partial) // 3
+
+
+async def test_shutdown_with_non_streaming_response_in_flight_settles_with_estimate(make):
+    h = await make(shutdown_timeout=0.3)
+    partial = b'{"id":"msg_mid","content":[{"type":"text","text":"' + b"z" * 1200
+    h.fake.reply(
+        Reply(chunks=[partial] + [b"z" * 100] * 200, content_type="application/json", delay=0.02)
+    )
+    req_task = asyncio.create_task(h.messages(msg_body(stream_=False)))
+    await wait_for(lambda: h.fake.active == 1 and bool(h.proxy.in_flight))
+    await asyncio.sleep(0.05)
+    db = h.cfg.db_path
+    await h.close()
+    req_task.cancel()
+    with pytest.raises((asyncio.CancelledError, aiohttp.ClientError)):
+        await req_task
+    with Store(db) as store:
+        (rec,) = store.records()
+    assert rec.state is State.ABORTED and rec.cost_estimated and rec.cost_usd > 0
+    assert rec.usage.prompt_tokens > 0 and rec.usage.output_tokens >= len(partial) // 3
+    await wait_for(lambda: h.fake.active == 0)
+
+
+async def test_serve_sigterm_settles_in_flight_stream(tmp_path, fake):
+    import signal
+
+    db = tmp_path / "sigterm.db"
+    cfg = Config(
+        host="127.0.0.1",
+        port=0,
+        db_path=db,
+        upstreams={Provider.ANTHROPIC: fake.url, Provider.OPENAI: fake.url},
+    )
+    fake.reply(stream(anthropic_events(text="x" * 60, deltas=500), delay=0.02))
+    holder: dict = {}
+    serve_task = asyncio.create_task(proxy_mod._serve(cfg, holder=holder, shutdown_timeout=0.3))
+    try:
+        await wait_for(lambda: "port" in holder)
+        async with aiohttp.ClientSession(base_url=f"http://127.0.0.1:{holder['port']}") as client:
+            resp = await client.post(
+                "/v1/messages", data=json.dumps(msg_body()).encode(), headers=ANTHROPIC_HEADERS
+            )
+            seen = await read_until(resp, b"event: content_block_delta", 10)
+            assert seen
+            signal.raise_signal(signal.SIGTERM)
+            await asyncio.wait_for(serve_task, timeout=5.0)
+            resp.close()
+    finally:
+        if not serve_task.done():
+            serve_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await serve_task
+    with Store(db) as store:
+        (rec,) = store.records()
+    assert rec.state is State.ABORTED
+    assert rec.reserved_usd == 0 and rec.reserved_tokens == 0
+    assert rec.usage.cache_read == 50000
+    assert rec.cost_estimated and rec.cost_usd > 0
+    await wait_for(lambda: fake.active == 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM is TerminateProcess on Windows")
+async def test_serve_subprocess_sigterm_settles_in_flight_stream(tmp_path, fake):
+    import subprocess
+
+    db = tmp_path / "sub.db"
+    port = free_port()
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f'[server]\nhost = "127.0.0.1"\nport = {port}\ndb_path = "{db.as_posix()}"\n'
+        f'[upstream]\nanthropic = "{fake.url}"\nopenai = "{fake.url}"\n',
+        encoding="utf-8",
+    )
+    fake.reply(stream(anthropic_events(text="x" * 60, deltas=500), delay=0.02))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "skinflint", "serve", "--config", str(cfg_path), "-q"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        async with aiohttp.ClientSession(base_url=f"http://127.0.0.1:{port}") as client:
+            deadline = time.monotonic() + 15.0
+            while True:
+                try:
+                    async with client.get("/_skinflint/health") as health:
+                        if health.status == 200:
+                            break
+                except aiohttp.ClientError:
+                    if time.monotonic() > deadline or proc.poll() is not None:
+                        raise
+                    await asyncio.sleep(0.05)
+            resp = await client.post(
+                "/v1/messages", data=json.dumps(msg_body()).encode(), headers=ANTHROPIC_HEADERS
+            )
+            await read_until(resp, b"event: content_block_delta", 10)
+            proc.terminate()
+            code = await asyncio.to_thread(proc.wait, 10)
+            resp.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    assert code == 0
+    with Store(db) as store:
+        (rec,) = store.records()
+    assert rec.state is State.ABORTED
+    assert rec.reserved_usd == 0 and rec.reserved_tokens == 0
+    assert rec.usage.cache_read == 50000
+    assert rec.cost_estimated and rec.cost_usd > 0
+    await wait_for(lambda: fake.active == 0)

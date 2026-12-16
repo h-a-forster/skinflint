@@ -32,7 +32,12 @@ from skinflint.config import Config
 from skinflint.model import Decision, Endpoint, Provider, Record, RequestInfo, Segment, State, Usage
 from skinflint.pricing import Pricing
 from skinflint.providers import ADAPTERS, Adapter, StreamTracker, client_name, detect
-from skinflint.providers.base import cache_lifetime, estimate_prompt, estimate_unfinished
+from skinflint.providers.base import (
+    cache_lifetime,
+    estimate_prompt,
+    estimate_unfinished,
+    output_chars,
+)
 from skinflint.store import Store
 
 log = logging.getLogger("skinflint")
@@ -49,6 +54,9 @@ HEARTBEAT_INTERVAL = 60.0
 # Longest silence tolerated from the upstream mid-response. Providers send keep-alive pings
 # during long generations, so this only trips on a hung connection.
 UPSTREAM_IDLE_TIMEOUT = 600.0
+# Grace period on shutdown (Ctrl+C, SIGTERM) before in-flight handlers are cancelled and
+# settled as aborted. Short enough to finish well inside process-supervisor kill timeouts.
+SHUTDOWN_TIMEOUT = 2.0
 MAX_BODY = 256 * 1024 * 1024
 MAX_CONVERSATIONS = 10_000
 # Free endpoints that stay reachable when unmetered = "block".
@@ -88,6 +96,7 @@ class Proxy:
         self.cpu = ThreadPoolExecutor(max_workers=2, thread_name_prefix="skinflint-profile")
         self.http: aiohttp.ClientSession | None = None
         self.in_flight: set[int] = set()  # ledger ids of unsettled calls, for heartbeats
+        self._active_tasks: set[asyncio.Task[Any]] = set()  # metered handler tasks still running
         self._profiling: set[Future] = set()  # background segmentation futures not yet saved
         self._profiling_lock = threading.Lock()
         self.beat: asyncio.Task[None] | None = None
@@ -113,12 +122,21 @@ class Proxy:
         self.beat = asyncio.create_task(self.heartbeat())
 
     async def stop(self, app: web.Application) -> None:
-        """Runs after every handler has finished: close upstream connections, then drain the
+        """Runs after every handler has finished: cancel any detached metered handlers so
+        they settle before the ledger closes, close upstream connections, then drain the
         ledger queue so the owner can close the store."""
         if self.beat is not None:
             self.beat.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self.beat
+        remaining = [t for t in self._active_tasks if not t.done()]
+        for task in remaining:
+            task.cancel()
+        if remaining:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(
+                    asyncio.gather(*remaining, return_exceptions=True), timeout=5.0
+                )
         if self.http is not None:
             await self.http.close()
         await asyncio.to_thread(self.cpu.shutdown, True)
@@ -338,6 +356,9 @@ class Proxy:
             call.cache_key = (provider.value, info.model, "scope:" + scope, agent, thread)
         call.est_prompt_tokens = info.est_prompt_tokens
         call.max_prompt_tokens = info.max_prompt_tokens
+        task = asyncio.current_task()
+        if task is not None:
+            self._active_tasks.add(task)
         try:
             return await self.forward(
                 call, adapter, endpoint, target, raw, data, info, conversation
@@ -348,6 +369,9 @@ class Proxy:
         except Exception as e:
             call.settle(State.ERROR, 500, error=f"proxy error: {e!r}")
             raise
+        finally:
+            if task is not None:
+                self._active_tasks.discard(task)
 
     async def forward(
         self,
@@ -393,7 +417,7 @@ class Proxy:
                     return await call.relay_stream(
                         upstream, adapter.stream_tracker(endpoint, injected_usage)
                     )
-                return call.relay_json(upstream, await upstream.read(), endpoint)
+                return await call.relay_json(upstream, endpoint)
         except UPSTREAM_ERRORS as e:
             call.settle(State.ERROR, 502, error=f"upstream unreachable: {e}")
             return self.upstream_failure(provider, e)
@@ -508,9 +532,23 @@ class Call:
         self.settle(State.ERROR, upstream.status, error=error_text(data.decode("utf-8", "replace")))
         return web.Response(status=upstream.status, headers=response_headers(upstream), body=data)
 
-    def relay_json(
-        self, upstream: aiohttp.ClientResponse, data: bytes, endpoint: Endpoint
+    async def relay_json(
+        self, upstream: aiohttp.ClientResponse, endpoint: Endpoint
     ) -> web.Response:
+        buf = bytearray()
+        try:
+            async for chunk in upstream.content.iter_any():
+                buf.extend(chunk)
+        except asyncio.CancelledError:
+            upstream.close()
+            self.settle_estimated_json(State.ABORTED, None, bytes(buf), "cancelled")
+            raise
+        except UPSTREAM_ERRORS as e:
+            self.settle_estimated_json(
+                State.ERROR, 502, bytes(buf), f"upstream response failed: {e!r}"
+            )
+            return self.proxy.upstream_failure(self.record.provider, e)
+        data = bytes(buf)
         adapter = ADAPTERS[self.record.provider]
         try:
             payload = json.loads(data)
@@ -525,8 +563,28 @@ class Call:
                 diag=diag,
             )
         except Exception as e:  # noqa: BLE001 - never fail the response because metering failed
-            self.settle(State.OK, upstream.status, error=f"could not read usage: {e}")
+            self.settle_estimated_json(
+                State.OK, upstream.status, data, f"could not read usage: {e}"
+            )
         return web.Response(status=upstream.status, headers=response_headers(upstream), body=data)
+
+    def settle_estimated_json(
+        self, state: State, status: int | None, partial: bytes, error: str
+    ) -> None:
+        """Settle a 2xx non-streaming response whose body was cut off or unparseable: bill
+        the prompt (cache-aware) plus output estimated from the bytes received so far."""
+        chars = output_chars(partial.decode("utf-8", "replace")) if partial else 0
+        estimated = estimate_unfinished(Usage(), chars, self.prompt_estimate())
+        if estimated is not None:
+            note = f"usage estimated from {chars:,} response chars"
+            error = f"{error}; {note}"
+        self.settle(
+            state,
+            status,
+            usage=estimated or Usage(),
+            error=error,
+            estimated=estimated is not None,
+        )
 
     async def relay_stream(
         self, upstream: aiohttp.ClientResponse, tracker: StreamTracker
@@ -987,13 +1045,60 @@ def _listen_sockets(host: str, port: int, sock_mod: Any = socket) -> list[socket
     return socks
 
 
+def _install_sigterm(
+    loop: asyncio.AbstractEventLoop, stop: asyncio.Event
+) -> Callable[[], None] | None:
+    """Arrange for SIGTERM to trigger a clean shutdown (settling in-flight requests)."""
+    if sys.platform != "win32":
+        try:
+            loop.add_signal_handler(signal.SIGTERM, stop.set)
+        except (NotImplementedError, RuntimeError):
+            return None
+
+        def restore_posix() -> None:
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(signal.SIGTERM)
+
+        return restore_posix
+
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def on_sigterm(_signum: int, _frame: Any) -> None:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(stop.set)
+
+    try:
+        prev = signal.signal(signal.SIGTERM, on_sigterm)
+    except (OSError, ValueError):
+        return None
+
+    def restore_win() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGTERM, prev)
+
+    return restore_win
+
+
 async def _serve(
-    cfg: Config, ready: threading.Event | None = None, holder: dict | None = None
+    cfg: Config,
+    ready: threading.Event | None = None,
+    holder: dict | None = None,
+    *,
+    shutdown_timeout: float = SHUTDOWN_TIMEOUT,
 ) -> None:
     proxy, store = build(cfg)
     try:
-        runner = web.AppRunner(proxy.app(), access_log=None, handle_signals=False)
+        runner = web.AppRunner(
+            proxy.app(),
+            access_log=None,
+            handle_signals=False,
+            shutdown_timeout=shutdown_timeout,
+        )
         await runner.setup()
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        restore_sigterm: Callable[[], None] | None = None
         try:
             sites: list[web.BaseSite]
             socks: list[socket.socket] = []
@@ -1012,17 +1117,16 @@ async def _serve(
                     sock.close()
                 raise
             port = runner.addresses[0][1] if runner.addresses else cfg.port
-            stop = asyncio.Event()
-            loop = asyncio.get_running_loop()
-            if ready is None and sys.platform != "win32" and hasattr(signal, "SIGTERM"):
-                with contextlib.suppress(NotImplementedError, RuntimeError):
-                    loop.add_signal_handler(signal.SIGTERM, stop.set)
+            if ready is None and hasattr(signal, "SIGTERM"):
+                restore_sigterm = _install_sigterm(loop, stop)
             if holder is not None:
                 holder.update(port=port, stop=stop, loop=loop)
             if ready is not None:
                 ready.set()
             await stop.wait()
         finally:
+            if restore_sigterm is not None:
+                restore_sigterm()
             await runner.cleanup()
     finally:
         store.close()

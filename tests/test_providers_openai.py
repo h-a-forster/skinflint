@@ -192,6 +192,85 @@ def test_usage_cached_and_written_subtracted_never_negative():
     assert (u.input_tokens, u.cache_read, u.cache_write_5m, u.cache_write_1h) == (0, 90, 50, 0)
 
 
+def test_usage_cache_write_tokens_details_30m_and_12h():
+    # Responses API shape with both 30m and 12h writes.
+    u = openai_usage(
+        {
+            "input_tokens": 10_000,
+            "input_tokens_details": {
+                "cached_tokens": 4_000,
+                "cache_write_tokens": 5_000,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 2_000,
+                    "ttl_12h_tokens": 3_000,
+                },
+            },
+            "output_tokens": 200,
+        }
+    )
+    assert (u.input_tokens, u.cache_read, u.cache_write_5m, u.cache_write_1h, u.output_tokens) == (
+        1_000,
+        4_000,
+        2_000,
+        3_000,
+        200,
+    )
+
+    # Chat Completions shape, with cache_write_tokens omitted (summed from details).
+    u_chat = openai_usage(
+        {
+            "prompt_tokens": 6_000,
+            "prompt_tokens_details": {
+                "cached_tokens": 1_000,
+                "cache_write_tokens_details": {
+                    "ttl_30m_tokens": 0,
+                    "ttl_12h_tokens": 4_000,
+                },
+            },
+            "completion_tokens": 50,
+        }
+    )
+    assert (
+        u_chat.input_tokens,
+        u_chat.cache_read,
+        u_chat.cache_write_5m,
+        u_chat.cache_write_1h,
+    ) == (
+        1_000,
+        1_000,
+        0,
+        4_000,
+    )
+
+    # Inconsistent response where ttl_12h_tokens exceeds cache_write_tokens: clamped to total.
+    u_clamped = openai_usage(
+        {
+            "input_tokens": 1_000,
+            "input_tokens_details": {
+                "cache_write_tokens": 300,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 100, "ttl_12h_tokens": 500},
+            },
+        }
+    )
+    assert (u_clamped.input_tokens, u_clamped.cache_write_5m, u_clamped.cache_write_1h) == (
+        700,
+        0,
+        300,
+    )
+
+    # Malformed cache_write_tokens_details falls back to 30m bucket.
+    u_bad = openai_usage(
+        {
+            "input_tokens": 1_000,
+            "input_tokens_details": {
+                "cache_write_tokens": 400,
+                "cache_write_tokens_details": "unexpected",
+            },
+        }
+    )
+    assert (u_bad.input_tokens, u_bad.cache_write_5m, u_bad.cache_write_1h) == (600, 400, 0)
+
+
 @pytest.mark.parametrize(
     "usage",
     [None, "x", {}, {"prompt_tokens": "9"}, {"prompt_tokens_details": 3, "prompt_tokens": 4}],
@@ -493,6 +572,8 @@ def test_unfinished_prompt_reads_the_previous_prompt_from_cache():
     assert p.input_tokens == p.prompt_tokens - p.cache_read and p.cache_write == 0
     assert p.prompt_tokens == 42_000
     assert cache_lifetime(Provider.OPENAI, prior) == 300  # the low end of 5-10 minutes
+    assert cache_lifetime(Provider.OPENAI, Usage(cache_write_5m=2_000)) == 1800
+    assert cache_lifetime(Provider.OPENAI, Usage(cache_write_1h=2_000)) == 43200
     # Below the cache minimum nothing was cached.
     p = estimate_prompt(Provider.OPENAI, 1_200, 1_920, Usage(input_tokens=1_000), 1_000)
     assert p == Usage(input_tokens=1_200)

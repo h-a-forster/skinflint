@@ -57,10 +57,23 @@ def openai_usage(usage: Any, service_tier: str | None = None) -> Usage:
         output = as_int(u.get("output_tokens")) or 0
         out_details = as_dict(u.get("output_tokens_details"))
     cached = as_int(details.get("cached_tokens")) or 0
-    written = as_int(details.get("cache_write_tokens")) or 0
+    written = as_int(details.get("cache_write_tokens"))
+    write_details = details.get("cache_write_tokens_details")
+    if isinstance(write_details, dict):
+        ttl_30m = as_int(write_details.get("ttl_30m_tokens")) or 0
+        ttl_12h = as_int(write_details.get("ttl_12h_tokens")) or 0
+        if written is None:
+            written = ttl_30m + ttl_12h
+        long_write = min(ttl_12h, written)
+        short_write = written - long_write
+    else:
+        written = written or 0
+        short_write = written
+        long_write = 0
     return Usage(
         input_tokens=max(0, total - cached - written),
-        cache_write_5m=written,
+        cache_write_5m=short_write,
+        cache_write_1h=long_write,
         cache_read=cached,
         output_tokens=output,
         reasoning_tokens=as_int(out_details.get("reasoning_tokens")) or 0,

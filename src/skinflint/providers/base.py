@@ -271,6 +271,8 @@ def error_message(err: Any) -> str:
 ANTHROPIC_CACHE_TTL = 300.0
 ANTHROPIC_CACHE_TTL_1H = 3600.0
 OPENAI_CACHE_TTL = 300.0
+OPENAI_CACHE_TTL_30M = 1800.0
+OPENAI_CACHE_TTL_12H = 43200.0
 OPENAI_CACHE_MIN = 1024  # OpenAI caches prompts of at least 1024 tokens ...
 OPENAI_CACHE_STEP = 128  # ... in 128-token increments
 # Bounds on the calibration ratio (reported / estimated prompt tokens) taken from the
@@ -282,6 +284,10 @@ def cache_lifetime(provider: Provider, prior: Usage) -> float:
     """Seconds a prefix cached by a request with usage `prior` stays readable."""
     if provider is Provider.ANTHROPIC:
         return ANTHROPIC_CACHE_TTL_1H if prior.cache_write_1h else ANTHROPIC_CACHE_TTL
+    if prior.cache_write_1h:
+        return OPENAI_CACHE_TTL_12H
+    if prior.cache_write_5m:
+        return OPENAI_CACHE_TTL_30M
     return OPENAI_CACHE_TTL
 
 
